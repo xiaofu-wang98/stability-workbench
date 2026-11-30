@@ -145,8 +145,8 @@ function upload(event: Event) {
           :dismissible="true"
           @dismiss="justUploaded = false"
           :steps="[
-            { label: '1. 前往确认项目检项字典', primary: true, onClick: () => scrollToAnchor('spec-step-assays') },
-            { label: '2. 录入批次放行 COA', onClick: () => scrollToAnchor('spec-step-coa') },
+            { label: '1. 核对并加入项目检项字典', primary: true, onClick: () => scrollToAnchor('spec-step-assays') },
+            { label: '2. 基于此标准新建放行 CoA（0M）表', to: { path: '/coa', query: { project: activeProjectCode || undefined, specification: selected.id } } },
             ...(selected.rows.length ? [{ label: '3. 按本标准建研究表', to: { path: '/new', query: { project: activeProjectCode || undefined, specification: selected.id } } }] : []),
           ]"
         />
@@ -161,6 +161,14 @@ function upload(event: Event) {
             </div>
             <div class="spec-head-actions">
               <a class="header-ghost-link" :href="'/api/v1/specifications/' + selected.id + '/file'">下载标准原件</a>
+              <RouterLink
+                v-if="selected.rows.length"
+                class="spec-primary-link"
+                style="background: #0f766e;"
+                :to="{ path: '/coa', query: { project: activeProjectCode || undefined, specification: selected.id } }"
+              >
+                新建放行 CoA（0M）表
+              </RouterLink>
               <RouterLink
                 v-if="selected.rows.length"
                 class="spec-primary-link"

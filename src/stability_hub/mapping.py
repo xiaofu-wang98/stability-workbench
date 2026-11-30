@@ -155,7 +155,10 @@ def map_observation(raw: RawObservation, context: ImportContext, config: Project
         fields["study"] = "release"
         fields.setdefault("condition", "release")
     elif fields.get("study") == "release":
-        raise NeedsReview("source_role", "Use release_coa role for a release observation")
+        raise NeedsReview(
+            "source_role",
+            "检测到放行检验/CoA 数据，请在导入页切换至「放行检验 / CoA」入口后重新上传解析。",
+        )
     if raw.formula:
         raise NeedsReview(
             "formula_result", "源格为公式，请核对原件并明确填写经核对的结果，系统不自行计算采用。"

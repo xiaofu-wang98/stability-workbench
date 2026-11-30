@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { NButton, NCollapse, NCollapseItem, NInput, NModal, NSelect, NTag, useMessage } from 'naive-ui';
 import { api } from '../api';
 
@@ -47,6 +47,22 @@ const categoryOptions = [
   { label: '5.安全性 / Safety', value: 'safety' },
   { label: '6.理化与其它 / General Tests', value: 'physicochemical_other' },
 ];
+
+const realSamples = computed(() =>
+  (audit.value?.samples || []).filter(s => s.raw_value !== s.cleaned_value || s.rule_code === 'exception_ref_extraction')
+);
+
+function formatVisibleWhitespace(value: string): string {
+  return (value || '').replace(/\r?\n/g, ' ↵ ');
+}
+
+function cellCoord(row: number, col: number): string {
+  let name = '';
+  for (let v = col; v > 0; v = Math.floor((v - 1) / 26)) {
+    name = String.fromCharCode(65 + ((v - 1) % 26)) + name;
+  }
+  return `${name}${row}`;
+}
 
 async function loadAudit() {
   if (!props.previewId) {
@@ -101,39 +117,45 @@ watch(() => [props.previewId, props.section], () => { void loadAudit(); }, { imm
 </script>
 
 <template>
-  <div v-if="audit && (audit.total > 0 || project)" class="audit-strip">
+  <div v-if="(audit && audit.total > 0) || project" class="audit-strip" :class="{ 'audit-strip-minimal': !audit || audit.total === 0 }">
     <div class="audit-strip-header">
       <div class="audit-badges">
-        <NTag type="success" size="small" :bordered="false">
-          已自动规范 {{ audit.total }} 项（原值留痕，不阻塞入库）
-        </NTag>
-        <NTag v-for="rule in audit.by_rule" :key="rule.rule_code" size="small" :bordered="false">
-          {{ rule.rule_label }}：{{ rule.count }}
-        </NTag>
+        <template v-if="audit && audit.total > 0">
+          <NTag type="success" size="small" :bordered="false">
+            系统已自动统一格式 {{ audit.total }} 处（仅留痕备查，无需你处理）
+          </NTag>
+          <NTag v-for="rule in audit.by_rule" :key="rule.rule_code" size="small" :bordered="false">
+            {{ rule.rule_label }}：{{ rule.count }}
+          </NTag>
+        </template>
+        <span v-else class="minimal-hint">本工作表无自动格式改写，原值直接进入解析。</span>
       </div>
       <NButton v-if="project" size="tiny" secondary type="primary" @click="promoteModal = true">
         + 未收录检项一键收入词典
       </NButton>
     </div>
 
-    <NCollapse v-if="audit.samples.length" style="margin-top: 8px;">
-      <NCollapseItem :title="`展开查看已自动规范明细（展示前 ${audit.samples.length} 条原值 → 规范值对照）`" name="samples">
+    <NCollapse v-if="audit && audit.total > 0 && realSamples.length" style="margin-top: 8px;">
+      <NCollapseItem :title="`展开查看格式统一对照（展示 ${realSamples.length} 条实质改写 · 仅作审计留痕）`" name="samples">
         <div class="audit-table-wrap">
           <table class="audit-table">
             <thead>
               <tr>
-                <th>位置</th>
-                <th>清洗规则</th>
-                <th>原文（已留痕）</th>
-                <th>规范解析值</th>
+                <th>坐标</th>
+                <th>统一规则与说明</th>
+                <th>原文（↵ 表示原格换行）</th>
+                <th>规范后值</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(s, idx) in audit.samples" :key="idx">
-                <td>R{{ s.row }}C{{ s.column }} ({{ s.field }})</td>
-                <td>{{ s.rule_label }}</td>
-                <td class="mono-raw">{{ s.raw_value }}</td>
-                <td class="mono-clean">{{ s.cleaned_value }}</td>
+              <tr v-for="(s, idx) in realSamples" :key="idx">
+                <td class="coord-col">{{ cellCoord(s.row, s.column) }} <small>({{ s.field }})</small></td>
+                <td>
+                  <div class="rule-title">{{ s.rule_label }}</div>
+                  <div class="rule-reason">{{ s.reason }}</div>
+                </td>
+                <td class="mono-raw"><span class="diff-old">{{ formatVisibleWhitespace(s.raw_value) }}</span></td>
+                <td class="mono-clean"><span class="diff-new">{{ formatVisibleWhitespace(s.cleaned_value) }}</span></td>
               </tr>
             </tbody>
           </table>
@@ -171,8 +193,17 @@ watch(() => [props.previewId, props.section], () => { void loadAudit(); }, { imm
   background: #f8fafc;
   border: 1px solid #cbd5e1;
   border-radius: 8px;
-  padding: 10px 14px;
-  margin-bottom: 12px;
+  padding: 9px 14px;
+  margin-bottom: 10px;
+}
+.audit-strip-minimal {
+  background: #fafbfc;
+  border-color: #e2e8f0;
+  padding: 6px 12px;
+}
+.minimal-hint {
+  font-size: 12px;
+  color: #64748b;
 }
 .audit-strip-header {
   display: flex;
@@ -203,19 +234,38 @@ watch(() => [props.previewId, props.section], () => { void loadAudit(); }, { imm
   padding: 6px 10px;
   border-bottom: 1px solid #f1f5f9;
   text-align: left;
+  vertical-align: top;
 }
 .audit-table th {
   background: #f8fafc;
   color: #475569;
 }
-.mono-raw {
-  color: #64748b;
+.coord-col {
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.coord-col small {
+  font-weight: 400;
+  color: #94a3b8;
+}
+.rule-title { font-weight: 600; color: #334155; }
+.rule-reason { font-size: 11.5px; color: #64748b; }
+.mono-raw, .mono-clean {
   font-family: ui-monospace, SFMono-Regular, monospace;
 }
-.mono-clean {
+.diff-old {
+  background: #fef2f2;
+  color: #991b1b;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.diff-new {
+  background: #f0fdf4;
   color: #15803d;
   font-weight: 600;
-  font-family: ui-monospace, SFMono-Regular, monospace;
+  padding: 1px 5px;
+  border-radius: 4px;
 }
 .promote-form {
   display: flex;

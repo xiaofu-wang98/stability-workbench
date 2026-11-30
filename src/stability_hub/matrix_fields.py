@@ -2,16 +2,21 @@
 import re
 
 LEGACY_IDENTITY_VERSION = 'v54-identity-1'
-IDENTITY_VERSION = 'v020-identity-2'
-IDENTITY_VERSIONS = {LEGACY_IDENTITY_VERSION, IDENTITY_VERSION}
+V020_IDENTITY_VERSION = 'v020-identity-2'
+IDENTITY_VERSION = 'v032-identity-3'
+IDENTITY_VERSIONS = {LEGACY_IDENTITY_VERSION, V020_IDENTITY_VERSION, IDENTITY_VERSION}
 
 
 def interpret_raw(raw, source=None):
     from .standards import select
     fields = select(raw, raw.fields if source is None else source)
-    return interpret_matrix_fields(fields, raw.location.section,
-        reference_rules=raw.source_value.get('identity_rule_version') in IDENTITY_VERSIONS,
-        explicit_protocol=raw.source_value.get('identity_rule_version') == IDENTITY_VERSION,
+    ver = raw.source_value.get('identity_rule_version')
+    return interpret_matrix_fields(
+        fields,
+        raw.location.section,
+        reference_rules=ver in IDENTITY_VERSIONS,
+        explicit_protocol=ver in {V020_IDENTITY_VERSION, IDENTITY_VERSION},
+        strict_unit_guardrail=ver == IDENTITY_VERSION,
     ) if raw.adapter == 'stability_matrix' else dict(fields)
 
 
@@ -63,9 +68,19 @@ def presentation_lines(text):
         value = value.replace('（', '(').replace('）', ')').replace('／', '/')
         value = re.sub(r'\s+', '', value).casefold()
         value = value.replace('毫升', 'ml').replace('毫克', 'mg').replace('微克', 'μg').replace('微升', 'μl')
-        # Strict CN<->EN container equivalence (never conflate 支 vs vial!)
-        value = re.sub(r'(?<=/)(?:bottles?|vials?)\b', '瓶', value)
-        value = re.sub(r'(?<=/)(?:pre[\s-]*filled\s*syringes?|syringes?|pens?|cartridges?)\b', '支', value)
+        # When comparing a 2-line CN+EN bilingual presentation (e.g. "0.5 ml/支" vs "0.5ml/vial"),
+        # align single-unit container words so protocol EN typos (vial/syringe/bottle) follow protocol
+        # as-is without blocking the entire sheet, while keeping numeric strength/volume strictly checked.
+        if len(lines) == 2 and any(has_cn(v) for v in lines) and any(not has_cn(v) for v in lines):
+            value = re.sub(
+                r'(?<=/)(?:bottles?|vials?|pre[\s-]*filled\s*syringes?|syringes?|pens?|cartridges?|ampoules?|瓶|支)\b',
+                'unit_container',
+                value,
+            )
+            value = re.sub(r'(?<=/)[瓶支]', 'unit_container', value)
+        else:
+            value = re.sub(r'(?<=/)(?:bottles?|vials?)\b', '瓶', value)
+            value = re.sub(r'(?<=/)(?:pre[\s-]*filled\s*syringes?|syringes?|pens?|cartridges?)\b', '支', value)
         value = re.sub(r'(?<=/)bags?\b', '袋', value)
         value = re.sub(r'(?<=/)box(?:es)?\b', '盒', value)
         return value
@@ -192,6 +207,8 @@ def item_text(parent, criterion, method='', subresult='', result=''):
         (r'碱性(?:峰|组分)|\bBasic\s+Peaks?\b', '碱性峰'),
         (r'主峰\d*的?p[I1l]值.*差值|difference\s+of\s+main\s+peak\s+p[I1l]', '主峰pI差值'),
         (r'主峰等电点|main peak pI', '主峰等电点'),
+        (r'O\s*糖修饰(?:和|与)主峰相关物\s*质|O-glycosylation\s+and\s+main\s+peak[\s-]*related\s+species', 'O糖修饰和主峰相关物质'),
+        (r'主峰相关物\s*质|main\s+peak[\s-]*related\s+species', '主峰相关物质'),
         (r'主峰|main peak', '主峰'),
         (r'其他峰|\bOthers\b', '其他峰'),
         (r'量效关系曲线|dose-dependent\s+curves?', '量效曲线一致性'),
@@ -223,6 +240,19 @@ def item_text(parent, criterion, method='', subresult='', result=''):
     filing = '中国申报' if has_cn_filing and not has_us_eu_filing else '美国/欧洲申报' if has_us_eu_filing and not has_cn_filing else ''
     if not sub and not filing and subresult and len(purity_labels) <= 1:
         first_subresult = next((line.strip() for line in subresult.splitlines() if line.strip()), '')
+        # Strip trailing unit suffix when reading unified 4-column "子检项/单位" cells (e.g. "Monomer / %" or "mOsmol/kg").
+        first_subresult = re.sub(
+            r'\s*/\s*(?:%|％|mg/m[lL]|μg/m[lL]|ug/m[lL]|μg/mg|ug/mg|EU/m[lL]|EU/mg|mOsmol/kg|cfu/10\s*m[lL]|粒/支|个/容器)\s*$',
+            '',
+            first_subresult,
+            flags=re.I,
+        ).strip()
+        if re.fullmatch(
+            r'(?:%|％|mg/m[lL]|μg/m[lL]|ug/m[lL]|μg/mg|ug/mg|EU/m[lL]|EU/mg|mOsmol/kg|cfu/10\s*m[lL]|粒/支|个/容器)',
+            first_subresult,
+            flags=re.I,
+        ):
+            first_subresult = ''
         cleaned_sub = re.sub(r'^[（(]\s*([^）)]+)\s*[）)]', r'\1', first_subresult)
         label = re.split(r'[:：%％（(≤≥<>]', cleaned_sub, maxsplit=1)[0].strip()
         if (re.search(r'[A-Za-z\u4e00-\u9fff]', label)
@@ -318,7 +348,7 @@ def selected_condition(text):
     return ' · '.join(parts)
 
 
-def interpret_matrix_fields(source, section, *, reference_rules=True, explicit_protocol=True):
+def interpret_matrix_fields(source, section, *, reference_rules=True, explicit_protocol=True, strict_unit_guardrail=True):
     """Raw fields remain exact source strings. This interpretation precedes human corrections."""
     fields = dict(source)
     title = source.get('study_title', '')
@@ -374,7 +404,12 @@ def interpret_matrix_fields(source, section, *, reference_rules=True, explicit_p
         fields['method_version'] = version
     # Acceptance units can describe a result, but numeric acceptance limits never become results.
     criterion = source.get('criterion', '')
-    unit = re.search(r'mg/ml|mg/mL|EU/mg|cfu/10\s*ml|mOsmol/kg', criterion, re.I)
-    fields['unit'] = unit.group() if unit else '%' if '%' in criterion or '％' in criterion else ''
+    criterion_for_unit = (
+        re.sub(r'[（(][^）)]*\b(?:Cl|CI|P)\s*=\s*\d+(?:\.\d+)?\s*%[^）)]*[）)]', '', criterion, flags=re.I)
+        if strict_unit_guardrail
+        else criterion
+    )
+    unit = re.search(r'mg/ml|mg/mL|EU/mg|cfu/10\s*ml|mOsmol/kg', criterion_for_unit, re.I)
+    fields['unit'] = unit.group() if unit else '%' if '%' in criterion_for_unit or '％' in criterion_for_unit else ''
     fields['presentation'] = normalize_presentation(source.get('presentation', ''))
     return fields

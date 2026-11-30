@@ -60,6 +60,10 @@ export type TaskCard = {
   needs_advanced_tool?: boolean;
   revisions?: Record<string, Revision>;
   guidance?: { title?: string; question?: string; help?: string; name_options?: GuidanceOption[] } | null;
+  risk_level?: 'low' | 'high';
+  risk_tag?: string;
+  allow_batch?: boolean;
+  is_stray_footer?: boolean;
 };
 
 type Group = { group_id: string; title: string; reason: string; scope: Record<string, unknown>; decision_count: number };
@@ -103,6 +107,10 @@ const cardSelectedChoice = ref<Record<string, number>>({});
 const cardReasons = ref<Record<string, string>>({});
 const cardCustomFields = ref<Record<string, Record<string, string>>>({});
 const cardExceptions = ref<Record<string, string[]>>({});
+const cardRememberRule = ref<Record<string, boolean>>({});
+const batchAllModalVisible = ref(false);
+const batchAllReason = ref('批量核对本表全部低风险项，确认与原件一致');
+const totalLowRiskCount = computed(() => groups.value.reduce((acc, g) => acc + (g.decision_count || 0), 0));
 
 const identityEnumOptions: Record<string, { value: string; label: string }[]> = {
   sample_type: [
@@ -395,9 +403,10 @@ async function applyTaskCard(card: TaskCard) {
     if (op === 'classify') {
       scope.role = choice?.role || 'auxiliary';
     }
-    const previewResult = await post<{ base_revision: number; fingerprint: string; changes: any[] }>('/tasks/preview', scope);
+    const previewResult = await post<{ base_revision: number; fingerprint: string; changes: any[]; exceptions?: { reason?: string }[] }>('/tasks/preview', scope);
     if (!previewResult.changes?.length) {
-      throw new Error('未检测到需要生效的改动，请核对所选选项或参数。');
+      const serverReason = previewResult.exceptions?.map(e => e.reason).filter(Boolean).join('；');
+      throw new Error(serverReason || '未检测到需要生效的改动，请核对所选选项或参数。');
     }
     await post('/tasks/apply', {
       base_revision: previewResult.base_revision,
@@ -406,10 +415,45 @@ async function applyTaskCard(card: TaskCard) {
       idempotency_key: crypto.randomUUID(),
       scope,
     });
+    // Optional: remember project fallback mapping rule when user opted in on a test_item decision
+    if (cardRememberRule.value[card.task_id] && fields.test_item && card.primary_candidate_id) {
+      try {
+        const cfg = await api<{ base_revision: number; config?: { items?: { id: string; label: string; method?: string; unit?: string }[] } }>(
+          '/projects/' + encodeURIComponent(props.project) + '/configuration',
+        );
+        const items = cfg.config?.items || [];
+        const matched = items.find(it => it.label === fields.test_item || it.id === fields.test_item);
+        const cand = props.candidates[card.primary_candidate_id];
+        if (matched && cand) {
+          const rf = cand.interpreted_fields || {};
+          await api('/projects/' + encodeURIComponent(props.project) + '/v5/rules', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              base_revision: cfg.base_revision,
+              idempotency_key: crypto.randomUUID(),
+              reason: `从来源核对记住本项目兜底映射：${rf.test_item || card.title} → ${matched.label}`,
+              upload_id: props.source,
+              candidate_id: card.primary_candidate_id,
+              source_name: rf.test_item || card.source_cells[0]?.text || matched.label,
+              method: rf.method || matched.method || '',
+              method_version: rf.method_version || '',
+              unit: rf.unit || matched.unit || '',
+              subresult: '',
+              item_id: matched.id,
+            }),
+          });
+          message.info(`已记住本项目兜底规则：后续导入将自动映射到「${matched.label}」`);
+        }
+      } catch {
+        // Fallback rule save is best-effort and never blocks the main confirmed card decision
+      }
+    }
     if (excluded.length === 0) {
       resolvedCardsHistory.value.push(card);
     }
     delete cardSelectedChoice.value[card.task_id];
+    delete cardRememberRule.value[card.task_id];
     cardExceptions.value[card.task_id] = [];
     const prevCount = taskCardsTotal.value || activeCards.value.length;
     const newCount = excluded.length > 0 ? prevCount : Math.max(0, prevCount - 1);
@@ -498,6 +542,41 @@ function openUndoModal() {
   undoReason.value = '撤销上次来源批量处理';
   undoModalVisible.value = true;
 }
+
+function openBatchAllModal() {
+  batchAllReason.value = '批量核对本表全部低风险项，确认与原件一致';
+  batchAllModalVisible.value = true;
+}
+
+function confirmBatchAllLowRisk() {
+  if (!groups.value.length || !batchAllReason.value.trim()) return;
+  const targets = [...groups.value];
+  const rText = batchAllReason.value.trim();
+  return run(async () => {
+    let appliedGroups = 0;
+    let appliedChanges = 0;
+    for (const grp of targets) {
+      const prev = await post<{ base_revision: number; fingerprint: string; changes: any[] }>('/tasks/preview', grp.scope);
+      if (!prev.changes?.length) continue;
+      await post('/tasks/apply', {
+        scope: grp.scope,
+        base_revision: prev.base_revision,
+        fingerprint: prev.fingerprint,
+        reason: grp.reason ? `${rText}（${grp.reason}）` : rText,
+        idempotency_key: crypto.randomUUID(),
+      });
+      appliedGroups += 1;
+      appliedChanges += prev.changes.length;
+    }
+    batchAllModalVisible.value = false;
+    plan.value = undefined;
+    selected.value = undefined;
+    try {
+      message.success(`已一键处理 ${appliedGroups} 组低风险项（共 ${appliedChanges} 处变动）`);
+    } catch {}
+    emit('saved');
+  });
+}
 function confirmUndo() {
   if (!undoReason.value.trim() || !undoBatch.value) return;
   return run(async () => {
@@ -519,19 +598,28 @@ function confirmUndo() {
   <section class="panel import-source-review" tabindex="-1">
     <div class="review-top-bar">
       <div class="top-meta">
-        <h2>工作表来源就地核对 · {{ section }}</h2>
+        <h2>本表必核异常清单 · {{ section }}</h2>
         <span class="counts-badge">
-          待核对独立任务 {{ taskCardsTotal || activeCards.length }} 项 · 影响 {{ summary?.affected_candidates ?? 0 }} 条结果
+          待处理 {{ taskCardsTotal || activeCards.length }} 项（影响 {{ summary?.affected_candidates ?? 0 }} 条结果）
         </span>
       </div>
       <div class="top-actions">
+        <NButton
+          v-if="groups.length"
+          type="primary"
+          size="small"
+          :disabled="busy"
+          @click="openBatchAllModal"
+        >
+          一键处理本表全部低风险项（{{ totalLowRiskCount }} 项）
+        </NButton>
         <NButton v-for="group in groups" :key="group.group_id" secondary type="warning" size="small" :disabled="busy" @click="inspect(group)">
-          批量处理：{{ group.title }} ({{ group.decision_count }})
+          预览：{{ group.title }} ({{ group.decision_count }})
         </NButton>
         <NButton v-if="undoBatch" size="small" secondary type="error" :disabled="busy" @click="openUndoModal">
-          撤销上一次批量处理
+          撤销上次批量处理
         </NButton>
-        <NButton size="small" :disabled="busy" @click="emit('cancel')">返回原件概要</NButton>
+        <NButton size="small" :disabled="busy" @click="emit('cancel')">收起异常清单</NButton>
       </div>
     </div>
 
@@ -667,8 +755,16 @@ function confirmUndo() {
         <div class="card-header">
           <div class="card-badges">
             <span class="coord-badge">{{ card.source_cells[0]?.coordinate || '来源格' }}</span>
-            <NTag size="small" type="warning">{{ card.code === 'identity_conflict' ? '双语冲突' : card.code === 'source_revision' ? '划线修订' : card.code === 'source_comment' ? '批注' : '待核对' }}</NTag>
-            <NTag size="small" type="info">影响 {{ card.affected_count }} 个时间点：{{ card.members.map(m => m.time_point).join(' / ') }}</NTag>
+            <NTag size="small" :type="card.risk_level === 'low' ? 'info' : 'error'">
+              {{ card.risk_level === 'low' ? '低风险 · 可批量' : '高风险 · 须逐项确认' }}
+            </NTag>
+            <NTag v-if="card.risk_tag" size="small" type="error" :bordered="false">{{ card.risk_tag }}</NTag>
+            <NTag v-if="card.is_stray_footer" size="small" type="warning">疑似表底备注</NTag>
+            <NTag size="small" type="warning">{{ card.code === 'identity_conflict' ? '双语冲突' : card.code === 'identity_ambiguity' ? '多写法身份' : card.code === 'source_revision' ? '划线修订' : card.code === 'source_comment' ? '批注' : card.code === 'region' ? '表外区域' : '待核对' }}</NTag>
+            <NTag v-if="card.affected_count > 0" size="small" type="info">
+              <template v-if="card.affected_count > 6">影响整表 {{ card.affected_count }} 条结果</template>
+              <template v-else>影响 {{ card.affected_count }} 个时间点：{{ [...new Set(card.members.map(m => m.time_point))].join(' / ') }}</template>
+            </NTag>
             <NButton v-if="card.needs_history_review" size="tiny" secondary type="warning" @click="emit('history', card.primary_candidate_id || '', card.needs_approval || false)">
               {{ card.needs_approval ? '复核历史采用' : '查看历史冲突' }}
             </NButton>
@@ -683,8 +779,9 @@ function confirmUndo() {
         </div>
 
         <div class="card-body">
-          <div class="source-evidence-box">
+          <div v-if="card.source_cells.length || cardRevisionSegments(card).length" class="source-evidence-box">
             <div class="evidence-text">
+              <span v-if="card.code === 'source_comment'" class="evidence-sub-label">当前格正文：</span>
               <template v-if="cardRevisionSegments(card).length">
                 <span v-for="(seg, sIdx) in cardRevisionSegments(card)" :key="sIdx">
                   <del v-if="seg.struck" class="struck-text">{{ seg.text }}</del>
@@ -696,7 +793,7 @@ function confirmUndo() {
               </template>
             </div>
             <div v-if="card.source_cells[0]?.comment" class="evidence-comment">
-              <strong>批注：</strong>{{ card.source_cells[0].comment }}
+              <strong>批注原文：</strong>{{ card.source_cells[0].comment }}
             </div>
           </div>
           <p class="card-detail">{{ card.detail_text }}</p>
@@ -828,7 +925,12 @@ function confirmUndo() {
               </div>
             </details>
 
-            <div class="card-submit-row">
+            <div class="card-submit-row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+              <label v-if="card.fields.includes('test_item') && card.primary_candidate_id" style="font-size: 12.5px; color: var(--text-secondary); display: flex; align-items: center; gap: 6px; cursor: pointer;">
+                <input type="checkbox" v-model="cardRememberRule[card.task_id]" :disabled="busy" />
+                记住为本项目后续导入的检项兜底规则
+              </label>
+              <span v-else />
               <NButton type="primary" size="small" :disabled="busy || !cardReasons[card.task_id]?.trim()" :loading="busy" @click="applyTaskCard(card)">
                 一次确认保存此项
               </NButton>
@@ -858,6 +960,22 @@ function confirmUndo() {
         <span class="resolved-text">✓ 已核对 · {{ card.source_cells[0]?.coordinate }} · {{ card.title }} (解决 {{ card.affected_count }} 条)</span>
       </div>
     </details>
+
+    <!-- Modal for One-Click All Low-Risk Groups -->
+    <NModal v-model:show="batchAllModalVisible" preset="dialog" title="一键处理本表全部低风险项" positive-text="确认一键应用" negative-text="取消" @positive-click="confirmBatchAllLowRisk">
+      <div style="margin-top: 10px; display: flex; flex-direction: column; gap: 10px;">
+        <p style="margin: 0; font-size: 13px; color: var(--text-secondary);">
+          将依次对以下 <strong>{{ groups.length }}</strong> 组低风险项（共 <strong>{{ totalLowRiskCount }}</strong> 项，不含 OOS/变更/高风险冲突）执行预览并写入审计留痕，随时可一键撤销：
+        </p>
+        <ul style="margin: 0; padding-left: 18px; font-size: 13px;">
+          <li v-for="g in groups" :key="g.group_id">{{ g.title }}（{{ g.decision_count }} 项）</li>
+        </ul>
+        <label style="font-size: 13px;">
+          批量核对依据（必填）：
+          <NInput v-model:value="batchAllReason" placeholder="请输入核对依据..." style="margin-top: 4px;" />
+        </label>
+      </div>
+    </NModal>
 
     <!-- Modal for Undo -->
     <NModal v-model:show="undoModalVisible" preset="dialog" title="撤销上一次来源批量处理" positive-text="确认撤销" negative-text="取消" @positive-click="confirmUndo">

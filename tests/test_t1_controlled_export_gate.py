@@ -67,9 +67,9 @@ def test_controlled_labels_for_new_and_existing_historical_plans(tmp_path, confi
         content = export(client, config.project, [view["id"]])
         with closing(load_workbook(BytesIO(content))) as book:
             grid = book.active
-            assert grid["A6"].value.startswith(original)
+            assert grid["B6"].value.startswith(original)
             assert grid["D2"].value == "UNIT-1" and grid["J3"].value == "□相城工厂X  ☑常熟工厂C  □园区工厂S"
-            assert [grid[cell].value for cell in ("C6", "D6")] == ["98", "97"]
+            assert [grid[cell].value for cell in ("E6", "F6")] == ["98", "97"]
 
 
 def test_controlled_frozen_events_stay_in_the_matched_batch_and_point(tmp_path):
@@ -104,10 +104,10 @@ def test_controlled_frozen_events_stay_in_the_matched_batch_and_point(tmp_path):
     assert not write_controlled_workbook(path, [{"sample_type": "DP", "condition": "5℃±3℃", "blocks": [first, second]}])
     with closing(load_workbook(path)) as book:
         grid = book.active
-        assert grid["A6"].value == "CCIT"
-        assert grid["C7"].value == ar and grid["D7"].value == f"{ae}\n{oos}"
+        assert grid["B6"].value == "CCIT"
+        assert grid["E7"].value == ar and grid["F7"].value == f"{ae}\n{oos}"
         assert all(grid.cell(row_number, 1).value is None for row_number in (8, 9))
-        assert grid["C16"].value is None and grid["D16"].value is None
+        assert grid["E16"].value is None and grid["F16"].value is None
 
 
 @pytest.fixture

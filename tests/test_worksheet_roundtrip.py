@@ -59,10 +59,10 @@ def test_controlled_export_stacks_batches_without_roundtrip_contract(tmp_path, c
             assert "☑长期试验 Long-term study" in rows[1][7]
             assert "温度 Temperature" in rows[2][2] and "放置方式 Placement method" in rows[2][2]
             assert {"A3:B3", "C3:G3", "H3:I3"} <= {str(area) for area in book.active.merged_cells.ranges}
-            assert "." in rows[4][3].splitlines()[1]
+            assert "." in rows[4][5].splitlines()[1]
             assert all(value is None for row in rows[headers[1][0] - 2:headers[1][0]] for value in row)
             remarks = [row for row in rows if row[0] == "备注 / Remark"]
-            assert "AE-TEST-001 · 复测说明已核对" in remarks[0][3]
+            assert "AE-TEST-001 · 复测说明已核对" in remarks[0][5]
             assert all(value is None for value in remarks[1][1:])
         finally:
             book.close()
@@ -100,35 +100,35 @@ def test_study_workbook_preserves_scope_versions_and_provenance(tmp_path, config
         blank = export()
         with TestClient(create_app(Store(tmp_path / 'other-store'), [config], actor)) as other:
             foreign = other.post('/api/v1/study-workbooks/preview',
-                                 files={'file': ('foreign.xlsx', edit_workbook(blank, 'D6', '2.10'))})
+                                 files={'file': ('foreign.xlsx', edit_workbook(blank, 'F6', '2.10'))})
             assert foreign.status_code == 404
             assert foreign.json()['code'] == 'worksheet_file_snapshot'
         assert preview(blank).json()['changes'] == []
         assert preview(edit_workbook(blank, 'F1', 'other batch')).json()['code'] == 'worksheet_file_structure'
-        assert preview(edit_workbook(blank, 'D6', '=1+1')).json()['code'] == 'worksheet_file_formula'
-        assert preview(edit_workbook(blank, 'C6', '2.10')).json()['changes'][0]['status'] == 'blocked'
-        filled = edit_workbook(blank, 'D6', '2.10')
+        assert preview(edit_workbook(blank, 'F6', '=1+1')).json()['code'] == 'worksheet_file_formula'
+        assert preview(edit_workbook(blank, 'E6', '2.10')).json()['changes'][0]['status'] == 'blocked'
+        filled = edit_workbook(blank, 'F6', '2.10')
         visible_only = strip_template_metadata(filled)
         export()
         assert preview(visible_only).json()['changes'][0]['status'] == 'new'
-        first = preview(edit_workbook(filled, 'C6', '2.10')).json()
+        first = preview(edit_workbook(filled, 'E6', '2.10')).json()
         assert [cell['status'] for cell in first['changes']] == ['blocked', 'new']
-        partial = commit(first, 'initial', coordinates=['D6'])
-        assert partial['remaining_coordinates'] == ['C6']
+        partial = commit(first, 'initial', coordinates=['F6'])
+        assert partial['remaining_coordinates'] == ['E6']
         initial = partial['result_version_ids'][0]
-        assert commit(first, 'initial', coordinates=['D6']) == partial
+        assert commit(first, 'initial', coordinates=['F6']) == partial
         assert commit(preview(filled).json(), 'repeat')['result_version_ids'] == []
         baseline = export(filled=True)
         ambiguous = preview(visible_only)
         assert ambiguous.status_code == 409
         assert ambiguous.json()['code'] == 'worksheet_file_ambiguous'
         assert [cell['status'] for cell in preview(baseline).json()['changes']] == ['unchanged']
-        updated = edit_workbook(baseline, 'D6', '2.20')
+        updated = edit_workbook(baseline, 'F6', '2.20')
         corrected = commit(preview(updated).json(), 'updated')['result_version_ids'][0]
         assert corrected != initial
-        competing = preview(edit_workbook(baseline, 'D6', '2.30')).json()
+        competing = preview(edit_workbook(baseline, 'F6', '2.30')).json()
         assert competing['changes'][0]['status'] == 'conflict'
-        assert commit(competing, 'keep-current', {'D6': 'keep'})['result_version_ids'] == []
+        assert commit(competing, 'keep-current', {'F6': 'keep'})['result_version_ids'] == []
         assert [cell['status'] for cell in preview(baseline).json()['changes']] == ['unchanged']
         sheet = client.get(sheet_path).json()
         assert sheet['cells'][0]['adopted']['result_version_id'] == corrected
@@ -148,16 +148,16 @@ def test_study_workbook_preserves_scope_versions_and_provenance(tmp_path, config
             rejected = client.post(sheet_path + '/study-workbooks/' + stale['source_id'], json={
                 'token': token, 'revision': stale['revision'], 'fingerprint': stale['fingerprint'],
                 'idempotency_key': 'restore-void', 'reason': 'Attempt to use pre-void workbook',
-                'decisions': {'D6': 'correct'},
+                'decisions': {'F6': 'correct'},
             })
             assert rejected.status_code == 409
             assert rejected.json()['code'] == 'worksheet_file_voided'
         finally:
             assert client.post(sheet_path + '/lease/release', json={'token': token}).status_code == 200
-        refreshed = edit_workbook(export(), 'D6', '2.40')
+        refreshed = edit_workbook(export(), 'F6', '2.40')
         assert preview(refreshed).json()['changes'][0]['status'] == 'new'
     with store.read() as conn:
         versions = conn.execute('SELECT id,slot_id,source_json FROM workflow_versions ORDER BY upload_sequence').fetchall()
         assert len(versions) == 2 and versions[0]['slot_id'] == versions[1]['slot_id']
-        assert all('D6' in row['source_json'] and 'worksheet_return' in row['source_json'] for row in versions)
+        assert all('F6' in row['source_json'] and 'worksheet_return' in row['source_json'] for row in versions)
         assert not conn.execute('PRAGMA foreign_key_check').fetchall()

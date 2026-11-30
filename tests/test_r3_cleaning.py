@@ -204,10 +204,10 @@ def test_r3_fix2_confirmation_and_results_expose_categories():
     )
     assert rows[8][0] == "1.鉴别"
     assert "肽图" in rows[8][1]
-    assert rows[8][2] == "肽图"
+    assert rows[8][2] == ""
     assert rows[9][0] == "2.纯度和杂质"
-    assert "纯度（SEC） · 单体" in rows[9][1]
-    assert rows[9][2] == "分子大小变异体 / %"
+    assert "纯度（SEC）" in rows[9][1]
+    assert rows[9][2] == "单体 / %"
 
 
 def test_r3_fix3_t3_subresult_col_no_false_missing_subresult():

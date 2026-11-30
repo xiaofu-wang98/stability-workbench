@@ -9,8 +9,20 @@ from .workflow_schema import STATEMENTS
 from .source_schema import SCHEMA as SOURCE_SCHEMA
 from .worksheet_schema import SCHEMA as WORKSHEET_SCHEMA
 
-CURRENT_VERSION = 21
+CURRENT_VERSION = 23
 MIGRATIONS = {
+    23: (
+        "ALTER TABLE sample_entities ADD COLUMN product_name TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE sample_entities ADD COLUMN manufacture_date TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE sample_entities ADD COLUMN expiry_date TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE sample_entities ADD COLUMN storage_condition TEXT NOT NULL DEFAULT ''",
+        "INSERT INTO schema_migrations(version, description) VALUES (23, 'Sample CoA release metadata (product name, mfg/expiry dates, storage condition)')",
+    ),
+    22: (
+        "ALTER TABLE sample_entities ADD COLUMN process_scale TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE sample_entities ADD COLUMN batch_phase TEXT NOT NULL DEFAULT ''",
+        "INSERT INTO schema_migrations(version, description) VALUES (22, 'Sample process scale and batch phase metadata')",
+    ),
     21: (
         """CREATE TABLE IF NOT EXISTS platform_categories (
             code TEXT PRIMARY KEY,

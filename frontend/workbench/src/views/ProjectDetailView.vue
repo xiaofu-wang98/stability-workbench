@@ -16,6 +16,22 @@ const props = defineProps<{
 const ctx = useWorkbenchContextStore();
 const sheetSearch = ref('');
 const uncommittedPreviews = ref<{ preview_id: string; filename: string; draft: number }[]>([]);
+type CoaSheetSummary = {
+  sample_id: string;
+  specification_id: string;
+  spec_filename: string;
+  version: number;
+  batch: string;
+  product_name: string;
+  material_stage: string;
+  sample_type: string;
+  presentation: string;
+  filled_count: number;
+  total_rows: number;
+  published_release_count: number;
+  updated_at: string;
+};
+const coaSheets = ref<CoaSheetSummary[]>([]);
 
 watch(
   () => props.project,
@@ -24,14 +40,22 @@ watch(
     cleanup(() => controller.abort());
     sheetSearch.value = '';
     uncommittedPreviews.value = [];
+    coaSheets.value = [];
     if (!code) return;
     try {
-      const list = await api<{ preview_id: string; filename: string; draft: number }[]>(
-        '/projects/' + encodeURIComponent(code) + '/previews?limit=25',
-        { signal: controller.signal },
-      );
+      const [list, coas] = await Promise.all([
+        api<{ preview_id: string; filename: string; draft: number }[]>(
+          '/projects/' + encodeURIComponent(code) + '/previews?limit=25',
+          { signal: controller.signal },
+        ).catch(() => []),
+        api<CoaSheetSummary[]>(
+          '/projects/' + encodeURIComponent(code) + '/coa-sheets',
+          { signal: controller.signal },
+        ).catch(() => []),
+      ]);
       if (!controller.signal.aborted) {
         uncommittedPreviews.value = list.filter(item => item.draft > 0);
+        coaSheets.value = coas;
       }
     } catch {
       // Optional project gap enrichment
@@ -102,6 +126,9 @@ function scrollToSection(id: string) {
         <RouterLink :to="{ path: '/specifications', query: { project } }">
           <NButton size="small">标准与 COA</NButton>
         </RouterLink>
+        <RouterLink :to="{ path: '/coa', query: { project } }">
+          <NButton size="small" type="info" secondary>放行 CoA（0M）表</NButton>
+        </RouterLink>
         <RouterLink :to="{ path: '/new', query: { project } }">
           <NButton type="primary" size="small">新建研究表</NButton>
         </RouterLink>
@@ -151,11 +178,50 @@ function scrollToSection(id: string) {
       <!-- Anchor Navigation Bar -->
       <div class="section-anchor-tabs">
         <button type="button" @click="scrollToSection('project-samples-section')">样品批次与研究表</button>
+        <button type="button" @click="scrollToSection('project-coa-section')">放行 CoA（0M）工作台（{{ coaSheets.length }}）</button>
         <button type="button" @click="scrollToSection('project-results-view')">检测结果台账</button>
         <button v-if="worksheetDrafts.length || uncommittedPreviews.length" type="button" @click="scrollToSection('project-drafts-section')">
           待补全计划与导入（{{ worksheetDrafts.length + uncommittedPreviews.length }}）
         </button>
       </div>
+    </section>
+
+    <!-- Section 1.5: Dedicated 0M Release CoA Workbench Section -->
+    <section id="project-coa-section" class="panel">
+      <div class="project-header-row" style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+        <div>
+          <h2 style="margin: 0;">放行 CoA（0M）工作台</h2>
+          <p class="muted" style="margin: 4px 0 0; font-size: 13px;">与稳定性研究表同构的 0M 专用电子检验表，支持中/英文 Word CoA 自动回填、正式放行发布与中英双语受控导出。</p>
+        </div>
+        <RouterLink :to="{ path: '/coa', query: { project } }">
+          <NButton type="primary" size="small">+ 新建 / 打开 0M CoA 表</NButton>
+        </RouterLink>
+      </div>
+      <div v-if="coaSheets.length" class="sample-cards-grid" style="margin-top: 12px;">
+        <NCard v-for="c in coaSheets" :key="c.sample_id + ':' + c.specification_id" size="small" hoverable>
+          <template #header>
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+              <strong>{{ c.batch }}</strong>
+              <NSpace size="small">
+                <NTag size="tiny" type="info">v{{ c.version }}</NTag>
+                <NTag v-if="c.published_release_count > 0" size="tiny" type="success">已发布 {{ c.published_release_count }} 项</NTag>
+                <NTag v-else size="tiny" type="warning">草稿</NTag>
+              </NSpace>
+            </div>
+          </template>
+          <div style="font-size: 13px; color: var(--text-secondary); display: flex; flex-direction: column; gap: 4px;">
+            <div><strong>依据标准：</strong>{{ c.spec_filename }}</div>
+            <div><strong>类别/规格：</strong>{{ [c.material_stage || c.sample_type, c.presentation].filter(Boolean).join(' · ') || '—' }}</div>
+            <div><strong>录入进度：</strong>{{ c.filled_count }} / {{ c.total_rows }} 项</div>
+          </div>
+          <template #action>
+            <RouterLink :to="{ path: '/coa', query: { project, sample: c.sample_id, specification: c.specification_id } }">
+              <NButton size="tiny" type="primary">进入 0M CoA 工作表</NButton>
+            </RouterLink>
+          </template>
+        </NCard>
+      </div>
+      <p v-else class="muted" style="margin-top: 10px;">该项目暂未创建 0M 放行 CoA 表。点击右上角按钮或前往「质量标准与 COA」基于标准一键创建。</p>
     </section>
 
     <!-- Section 1: Samples & Worksheets -->
@@ -204,8 +270,8 @@ function scrollToSection(id: string) {
               <RouterLink v-else :to="{ path: '/new', query: { project, sample: s.id, batch: s.batch } }">
                 <NButton size="tiny" type="primary">新建研究表</NButton>
               </RouterLink>
-              <RouterLink :to="{ path: '/specifications', query: { project, sample: s.id, batch: s.batch, focus: 'coa' } }">
-                <NButton size="tiny">COA</NButton>
+              <RouterLink :to="{ path: '/coa', query: { project, sample: s.id, batch: s.batch } }">
+                <NButton size="tiny" type="info" secondary>0M CoA 表</NButton>
               </RouterLink>
               <RouterLink :to="{ path: '/import', query: { project, sample: s.id, batch: s.batch } }">
                 <NButton size="tiny">上传数据</NButton>

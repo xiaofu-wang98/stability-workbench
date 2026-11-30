@@ -68,12 +68,12 @@ def clean_observation_events(raw: Any) -> list[dict[str, Any]]:
             "reason": reason,
         })
 
-    # A1: comparator-prefixed numeric result (e.g. '<0.2', '＜0.45')
+    # A1: comparator-prefixed numeric result (only record when symbol/format actually changed, e.g. '＜0.45' -> '<0.45')
     result_raw = str(fields.get("result", "") or "").strip()
     if result_raw and COMPARATOR_RESULT_RE.match(result_raw):
         norm_cmp = result_raw.replace("＜", "<").replace("＞", ">").replace("<=", "≤").replace(">=", "≥")
-        if norm_cmp != result_raw or result_raw[0] in ("<", ">", "＜", "＞"):
-            add("comparator_numeric_fix", "result", result_raw, norm_cmp, "带比较符数值按比较符+数值安全解析")
+        if norm_cmp != result_raw:
+            add("comparator_numeric_fix", "result", result_raw, norm_cmp, "全角或双字符比较符规范为标准比较符（原值留痕）")
 
     # A2: SOP(G)-RQA-0-001 unit & fullwidth normalization
     unit_raw = str(fields.get("unit", "") or "").strip()
@@ -105,7 +105,7 @@ def clean_observation_events(raw: Any) -> list[dict[str, Any]]:
                 item_text=fields.get("test_item", ""),
                 method_text=method_raw,
             )
-            if hit and sig and method_raw.casefold() != hit["name_zh"].casefold():
+            if hit and sig and method_raw.casefold() != hit["name_zh"].casefold() and sig.casefold() != method_raw.casefold():
                 # Record only when the raw method is a non-canonical shorthand (e.g. nrCE, SEC)
                 if len(method_raw) <= 12 and method_raw.isascii():
                     add("catalog_synonym_canonicalize", "method", method_raw, sig, "缩写方法名经平台总词典归一化匹配")

@@ -11,25 +11,103 @@ export type SourceCandidate = {
   raw_fields: Record<string, string>; interpreted_fields: Record<string, string>; corrections: Record<string, string>;
   revisions?: Record<string, Revision>; comment?: string; detail: string; allowed_actions: string[]; issues?: CandidateIssue[];
 };
-const props = defineProps<{ candidate: SourceCandidate; revision: number; source: string; candidatesList?: SourceCandidate[] }>();
-const emit = defineEmits<{ saved: []; close: []; review: [candidate: string]; navigate: [id: string] }>();
+const props = defineProps<{
+  candidate: SourceCandidate;
+  revision: number;
+  source: string;
+  project?: string;
+  candidatesList?: SourceCandidate[];
+  linkedWorksheetId?: string | null;
+  linkedWorksheetName?: string;
+  committedVersionId?: string | null;
+  isInvalidated?: boolean;
+  invalidationReason?: string;
+}>();
+const emit = defineEmits<{ saved: []; close: []; review: [candidate: string]; navigate: [id: string]; exclude: [candidate: SourceCandidate] }>();
 
 const message = useMessage();
 const candidate = computed(() => props.candidate);
 const editable = computed(() => candidate.value.allowed_actions.includes('edit'));
+const isStrayFooter = computed(() =>
+  !(candidate.value.raw_fields?.test_item || '').trim() && !(candidate.value.raw_fields?.method || '').trim()
+);
+const canExclude = computed(() => candidate.value.allowed_actions.includes('withdraw'));
+const committedBatch = computed(() =>
+  candidate.value.interpreted_fields?.batch || candidate.value.raw_fields?.batch || ''
+);
+const hasPriorEdits = computed(() => Object.keys(candidate.value.corrections || {}).length > 0);
+
+// Inline GMP invalidation for already-committed results
+const voidOpen = ref(false);
+const voidBusy = ref(false);
+const voidReason = ref('');
+const voidImpact = ref<{ base_revision: number; value: string; studies?: { id: string; name: string }[] } | null>(null);
+const voidKey = ref('');
+const voidQuickReasons = [
+  '表底说明/检测地点备注误入库，非正式检测结果',
+  '导入核对有误，作废当前采用值',
+  '重复或无效单元格，作废不采用',
+];
+
+async function startInlineVoid() {
+  if (!props.committedVersionId || voidBusy.value) return;
+  voidBusy.value = true;
+  error.value = '';
+  try {
+    voidImpact.value = await api('/results/' + encodeURIComponent(props.committedVersionId) + '/invalidate');
+    voidKey.value = crypto.randomUUID();
+    voidReason.value = isStrayFooter.value ? voidQuickReasons[0] : '';
+    voidOpen.value = true;
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    voidBusy.value = false;
+  }
+}
+
+async function confirmInlineVoid() {
+  if (!props.committedVersionId || !voidImpact.value || !voidReason.value.trim() || voidBusy.value) return;
+  voidBusy.value = true;
+  error.value = '';
+  try {
+    await api('/results/' + encodeURIComponent(props.committedVersionId) + '/invalidate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        base_revision: voidImpact.value.base_revision,
+        idempotency_key: voidKey.value || crypto.randomUUID(),
+        reason: voidReason.value.trim(),
+      }),
+    });
+    voidOpen.value = false;
+    voidImpact.value = null;
+    try { message.success('已按 GMP 留痕作废该结果，历史记录已保留'); } catch {}
+    emit('saved');
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    voidBusy.value = false;
+  }
+}
 const savedOverrides = ref<Record<string, string>>({});
 const current = computed(() => ({ ...candidate.value.interpreted_fields, ...candidate.value.corrections, ...savedOverrides.value }));
 const values = ref<Record<string, string>>({ ...current.value });
 watch(() => props.candidate.id, () => {
   savedOverrides.value = {};
   plan.value = undefined;
-  reason.value = '';
+  reason.value = '核对原件后修正';
+  voidOpen.value = false;
+  voidImpact.value = null;
+  voidReason.value = '';
 });
 watch(current, val => { values.value = { ...val }; }, { deep: true });
 
-const reason = ref('');
+const reason = ref('核对原件后修正');
 const processing = ref(false);
 const error = ref('');
+const sheetHeaderIssue = computed(() =>
+  (candidate.value.issues || []).find(i => i.code === 'identity_ambiguity' || i.code === 'identity'),
+);
 const differences = computed(() => Object.fromEntries(Object.keys(sourceFieldLabels)
   .filter(field => (values.value[field] ?? '') !== (current.value[field] ?? ''))
   .map(field => [field, values.value[field] ?? ''])));
@@ -84,12 +162,15 @@ function inspect() {
 function save() {
   const preview = plan.value;
   if (!preview) return;
+  const hasRecord = Boolean(preview.record);
   return run(async () => {
     await api(endpoint.value, request('PATCH', preview.command));
     savedOverrides.value = { ...savedOverrides.value, ...preview.command.fields };
     plan.value = undefined;
-    reason.value = '';
-    try { message.success('已保存单元格修改草稿'); } catch {}
+    reason.value = '核对原件后修正';
+    try {
+      message.success(hasRecord ? '已保存单元格修改草稿' : '已保存本格修改草稿（该格尚有其他关联项待核对）');
+    } catch {}
     emit('saved');
   });
 }
@@ -99,7 +180,7 @@ defineExpose({ isDirty });
 async function quickSave() {
   if (!editable.value || !Object.keys(differences.value).length || !reason.value.trim()) return;
   await inspect();
-  if (plan.value?.record) await save();
+  if (plan.value) await save();
 }
 </script>
 
@@ -137,6 +218,96 @@ async function quickSave() {
         </div>
 
         <NAlert v-if="error" type="error" role="alert" style="margin-bottom: 12px;">{{ error }}</NAlert>
+
+        <NAlert v-if="editable && sheetHeaderIssue" type="info" title="提示：此格受整表共享表头问题影响" style="margin-bottom: 12px;">
+          当前单元格挂有共享表头争议（如整表规格、批号或条件）。建议点击下方按钮回到异常核对区一次性处理整张表，无需逐格重复填写。
+          <div style="margin-top: 8px;">
+            <NButton size="small" type="primary" secondary @click="emit('review', candidate.id)">
+              前往整表核对任务一次处理
+            </NButton>
+          </div>
+        </NAlert>
+
+        <NAlert v-if="isStrayFooter && editable" type="warning" title="疑似表底备注／说明格（无对应检项）">
+          原表此行未填写「检测项目」和「方法」，内容「{{ candidate.raw_fields?.result || '—' }}」很可能是表底备注或检测地点说明，而非正式检测结果。
+          <div style="margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap;">
+            <NButton v-if="canExclude" size="small" type="warning" :disabled="processing" @click="emit('exclude', candidate)">
+              标为表底备注（不入库）
+            </NButton>
+          </div>
+        </NAlert>
+
+        <section v-if="!editable && hasPriorEdits" class="plan-preview">
+          <h4>入库前人工修改留痕</h4>
+          <ul>
+            <li v-for="(val, field) in candidate.corrections" :key="field">
+              {{ sourceFieldLabels[field] || field }}：{{ candidate.raw_fields[field] || '空白' }} → <strong>{{ val }}</strong>
+            </li>
+          </ul>
+        </section>
+
+        <section v-if="!editable" class="committed-action-box">
+          <h4>已入库记录管理（GMP 审计留痕）</h4>
+          <NAlert v-if="isInvalidated" type="info" style="margin-bottom: 10px;">
+            此结果已留痕作废（取消采用，原件与历史保留）。作废原因：{{ invalidationReason || '已记录' }}
+          </NAlert>
+          <p v-else class="committed-hint">
+            <template v-if="isStrayFooter">
+              此格在原表无对应检项（疑似表底说明/检测地点备注），如属误入库可直接点击下方按钮就地走 GMP 留痕作废，作废后自动取消在研究表与台账中的采用。
+            </template>
+            <template v-else>
+              此格数据已写入正式库；如需取消采用可直接下方留痕作废，或前往所属研究表／项目台账更正。
+            </template>
+          </p>
+
+          <div v-if="voidOpen && voidImpact" class="void-confirm-box">
+            <div class="void-confirm-title">确认留痕作废原入库值：<strong>{{ voidImpact.value }}</strong></div>
+            <div v-if="voidImpact.studies?.length" class="void-studies-note">
+              将同步取消其在 {{ voidImpact.studies.length }} 张研究表中的采用：{{ voidImpact.studies.map(s => s.name).join('、') }}
+            </div>
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; font-weight: 600; color: #334155;">
+              作废原因（必填，写入 GMP 审计日志）
+              <NInput v-model:value="voidReason" type="textarea" :rows="2" placeholder="请输入作废原因..." :disabled="voidBusy" />
+            </label>
+            <div class="quick-pills">
+              <NButton v-for="pill in voidQuickReasons" :key="pill" size="tiny" secondary type="warning" :disabled="voidBusy" @click="voidReason = pill">
+                {{ pill }}
+              </NButton>
+            </div>
+            <div class="actions-row" style="margin-top: 8px;">
+              <NButton size="small" type="error" :loading="voidBusy" :disabled="voidBusy || !voidReason.trim()" @click="confirmInlineVoid">
+                确认留痕作废
+              </NButton>
+              <NButton size="small" :disabled="voidBusy" @click="voidOpen = false">取消</NButton>
+            </div>
+          </div>
+
+          <div class="actions-row" style="margin-top: 10px; flex-wrap: wrap;">
+            <NButton
+              v-if="committedVersionId && !isInvalidated && !voidOpen"
+              size="small"
+              type="error"
+              :loading="voidBusy"
+              @click="startInlineVoid"
+            >
+              留痕作废此结果
+            </NButton>
+            <RouterLink
+              v-if="linkedWorksheetId"
+              class="drawer-nav-link"
+              :to="'/worksheets/' + encodeURIComponent(linkedWorksheetId)"
+            >
+              打开所属研究表 →
+            </RouterLink>
+            <RouterLink
+              v-if="project"
+              class="drawer-nav-link secondary"
+              :to="{ path: '/projects/' + encodeURIComponent(project), query: { focus: 'results', batch: committedBatch || undefined } }"
+            >
+              前往项目台账 →
+            </RouterLink>
+          </div>
+        </section>
 
         <section v-if="editable && candidate.issues && candidate.issues.length" class="issues-section">
           <h4>待核对原格问题 ({{ candidate.issues.length }})</h4>
@@ -276,4 +447,13 @@ async function quickSave() {
 .fields-table th, .fields-table td { border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); padding: 6px 8px; text-align: left; min-width: 0; }
 .fields-table input { width: 100%; min-height: 30px; padding: 3px 6px; font: inherit; border: 1px solid var(--border-strong); border-radius: 4px; }
 .drawer-footer { display: flex; justify-content: flex-end; gap: 8px; width: 100%; }
+.committed-action-box { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: var(--radius-md); padding: 12px 14px; }
+.committed-action-box h4 { margin: 0 0 6px; font-size: 13.5px; color: #0f172a; }
+.committed-hint { margin: 0; font-size: 12.5px; color: #475569; line-height: 1.5; }
+.drawer-nav-link { display: inline-flex; align-items: center; padding: 6px 12px; border-radius: 6px; background: #0f4c81; color: #ffffff; font-size: 12.5px; font-weight: 600; text-decoration: none; }
+.drawer-nav-link.secondary { background: #e2e8f0; color: #1e293b; }
+.drawer-nav-link:hover { opacity: 0.9; }
+.void-confirm-box { margin-top: 10px; padding: 10px 12px; background: #fff5f5; border: 1px solid #fecaca; border-radius: 8px; display: flex; flex-direction: column; gap: 8px; }
+.void-confirm-title { font-size: 13px; color: #991b1b; }
+.void-studies-note { font-size: 12px; color: #7f1d1d; }
 </style>

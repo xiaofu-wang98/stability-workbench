@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
 from .models import StabilityRecord, digest
 from .workflow_common import WorkflowError,encoded
@@ -45,11 +46,23 @@ def analysis_scope(rec):
             rec.key.purpose,rec.key.reporting_basis)
 
 
+def _is_placeholder_scope_value(value: str | None) -> bool:
+    text = (value or "").strip()
+    return not text or text.startswith("原文未注明") or text in {"未注明", "not_reported"}
+
+
 def chart_data(snapshot,view='adopted',axis=None,aligned_fields=()):
     records = [(entry[view] or entry['display'],
                 StabilityRecord.model_validate_json((entry[view] or entry['display'])['record_json']),
                 entry[view] is not None) for entry in snapshot['entries']]
-    scopes = {tuple('研究内显式对齐' if field in aligned_fields else value for field,value in
+    eff_aligned = set(aligned_fields)
+    # Auto-align presentation / study_id when all records only carry synthetic '原文未注明@...' placeholders
+    for field_name, idx in (('presentation', 1), ('study_id', 3)):
+        if field_name not in eff_aligned:
+            vals = {analysis_scope(rec)[idx] for _, rec, _ in records}
+            if len(vals) > 1 and all(_is_placeholder_scope_value(v) for v in vals):
+                eff_aligned.add(field_name)
+    scopes = {tuple('研究内显式对齐' if field in eff_aligned else value for field,value in
                     zip(('sample_type','presentation','study','study_id','condition','item','method','method_version','unit','time_unit','purpose','reporting_basis'),analysis_scope(rec),strict=True)) for _,rec,_ in records}
     if len(scopes) != 1:
         raise WorkflowError('chart_scope','PNG须选择同一样品规格、条件、研究、检测项、方法/版本、单位和时间单位。')
@@ -111,13 +124,29 @@ _OMITTED_REASON_ZH = {
 }
 
 
-def write_png(path,snapshot,view='adopted',aligned_fields=()):
+_CHART_PALETTE = (
+    "#1d4ed8",  # deep royal blue
+    "#dc2626",  # crimson
+    "#059669",  # emerald
+    "#d97706",  # amber
+    "#7c3aed",  # violet
+    "#0891b2",  # cyan
+    "#be185d",  # magenta
+    "#4f46e5",  # indigo
+)
+_CHART_MARKERS = ("o", "s", "^", "D", "v", "P", "*", "X")
+
+
+def write_png(path, snapshot, view='adopted', aligned_fields=(), *, language: str = 'bilingual'):
     import re
     import matplotlib
     matplotlib.use('Agg')
     from matplotlib import pyplot as plt
     from matplotlib.font_manager import FontProperties
-    data = chart_data(snapshot,view,aligned_fields=aligned_fields)
+    from .display_formatting import bilingual_label, translate_qc_text
+
+    lang = language if language in {"zh", "en", "bilingual"} else "bilingual"
+    data = chart_data(snapshot, view, aligned_fields=aligned_fields)
     if not data['points']:
         raise WorkflowError(
             'chart_no_numeric_points',
@@ -125,115 +154,228 @@ def write_png(path,snapshot,view='adopted',aligned_fields=()):
             422,
         )
     font_path = Path('C:/Windows/Fonts/msyh.ttc')
-    font = FontProperties(fname=str(font_path)) if font_path.exists() else FontProperties()
-    title_font = FontProperties(fname=str(font_path), size=10.5) if font_path.exists() else FontProperties(size=10.5)
+    font = FontProperties(fname=str(font_path), size=9.5) if font_path.exists() else FontProperties(size=9.5)
+    title_font = FontProperties(fname=str(font_path), size=11, weight='bold') if font_path.exists() else FontProperties(size=11, weight='bold')
+    sub_font = FontProperties(fname=str(font_path), size=8.8) if font_path.exists() else FontProperties(size=8.8)
     legend_font = FontProperties(fname=str(font_path), size=8.5) if font_path.exists() else FontProperties(size=8.5)
-    note_font = FontProperties(fname=str(font_path), size=8) if font_path.exists() else FontProperties(size=8)
-    sample,presentation,study,study_id,condition,item,method,version,unit,time_unit,purpose,reporting_basis = data['scope']
-    fig,ax = plt.subplots(figsize=(11,6))
+    note_font = FontProperties(fname=str(font_path), size=7.8) if font_path.exists() else FontProperties(size=7.8)
+
+    sample, presentation, study, study_id, condition, item, method, version, unit, time_unit, purpose, reporting_basis = data['scope']
+    fig, ax = plt.subplots(figsize=(11.2, 6.2), facecolor='white')
+    fig.patch.set_edgecolor('#CBD5E1')
+    fig.patch.set_linewidth(1.2)
+    ax.set_facecolor('white')
     try:
-        grouped = {series['batch']:series['values'] for series in data['series']}
+        grouped = {series['batch']: series['values'] for series in data['series']}
         legend_labels: list[str] = []
-        for batch,points in grouped.items():
+
+        # Collect points per X coordinate so multi-batch annotations never collide vertically
+        points_by_x: dict[Any, list[tuple[float, str, str]]] = {}
+        for idx, (batch, points) in enumerate(grouped.items()):
+            color = _CHART_PALETTE[idx % len(_CHART_PALETTE)]
+            marker = _CHART_MARKERS[idx % len(_CHART_MARKERS)]
             ax.plot(
                 [p['x'] for p in points],
                 [float(p['value']) if p['value'] is not None else float('nan') for p in points],
-                marker='o',
-                linewidth=1.9,
-                markersize=5.5,
+                color=color,
+                marker=marker,
+                markerfacecolor=color,
+                markeredgecolor='white',
+                markeredgewidth=0.9,
+                linewidth=2.2,
+                markersize=6.8,
                 linestyle='--' if '· 变更前 ·' in batch else '-',
                 label=batch,
+                zorder=4,
             )
             legend_labels.append(batch)
-            if data['axis']['mode']=='detail' and len(data['points']) <= 50:
-                for point in points:
-                    if point['value'] is not None:
-                        ax.annotate(
-                            point['value'],
-                            (point['x'],float(point['value'])),
-                            xytext=(4,6),
-                            textcoords='offset points',
-                            fontsize=8,
-                            fontproperties=note_font,
-                        )
-        method_label = method + ('/'+version if version != 'not_reported' else '')
+            for point in points:
+                if point['value'] is not None:
+                    points_by_x.setdefault(point['x'], []).append((float(point['value']), str(point['value']), color))
+
+        # Smart anti-overlap annotations in detail mode (or <= 60 plotted points)
+        if (data['axis']['mode'] == 'detail' or len(grouped) > 1) and len(data['points']) <= 60:
+            y_lo_ann = float(data['axis']['min'])
+            y_span = max(1e-9, float(data['axis']['max']) - y_lo_ann)
+            for x_val, items_at_x in points_by_x.items():
+                items_sorted = sorted(items_at_x, key=lambda t: t[0])
+                n_here = len(items_sorted)
+                placed_y: list[float] = []
+                for idx_y, (yv, txt, col) in enumerate(items_sorted):
+                    near_bottom = yv <= y_lo_ann + y_span * 0.045
+                    if n_here == 2 and abs(items_sorted[1][0] - items_sorted[0][0]) < y_span * 0.065:
+                        if near_bottom:
+                            dy = 7 + idx_y * 11
+                        else:
+                            dy = -13 if idx_y == 0 else 8
+                    else:
+                        dy = 8
+                        if placed_y and abs(yv - placed_y[-1]) < y_span * 0.055:
+                            dy = (8 + 11 * idx_y) if near_bottom else (-13 if idx_y % 2 == 1 else 9 + 11 * (idx_y // 2))
+                    placed_y.append(yv)
+                    ax.annotate(
+                        txt,
+                        (x_val, yv),
+                        xytext=(0, dy),
+                        textcoords='offset points',
+                        ha='center',
+                        fontsize=7.6,
+                        color=col,
+                        fontproperties=note_font,
+                        bbox={'boxstyle': 'round,pad=0.12', 'facecolor': 'white', 'edgecolor': 'none', 'alpha': 0.82},
+                        zorder=5,
+                    )
+
+        method_label = method + ('/' + version if version != 'not_reported' else '')
         if data["standard_limits"]:
-            for bound, label in (("lower", "标准下限"), ("upper", "标准上限")):
-                value = data["standard_limits"][bound]
+            lo_val = data["standard_limits"].get("lower")
+            hi_val = data["standard_limits"].get("upper")
+            if lo_val is not None and hi_val is not None:
+                ax.axhspan(lo_val, hi_val, color='#10b981', alpha=0.06, zorder=1)
+            for bound, zh_lbl, en_lbl in (("lower", "标准下限", "Lower Limit"), ("upper", "标准上限", "Upper Limit")):
+                value = data["standard_limits"].get(bound)
                 if value is not None:
-                    lim_label = f"{label} ({value:g})"
-                    ax.axhline(value, color="#b4432c", linestyle="--", linewidth=1.4, label=lim_label)
+                    lbl_txt = f"{zh_lbl}/{en_lbl}" if lang == "bilingual" else (en_lbl if lang == "en" else zh_lbl)
+                    lim_label = f"{lbl_txt} ({value:g})"
+                    ax.axhline(value, color="#dc2626", linestyle="--", linewidth=1.45, alpha=0.88, label=lim_label, zorder=3)
                     legend_labels.append(lim_label)
-        status_label = '正式采用值' if view == 'adopted' else '展示值（仅绘制已确认精确数值）'
-        study_label = {'long_term':'长期','accelerated':'加速','stress':'应力','release':'放行'}.get(study,study)
-        purpose_label = {'routine':'常规考察','reference':'参考品','unknown':'常规/未注明'}.get(purpose,purpose)
-        mode_label = {'overview': '总览刻度', 'detail': '细节刻度', 'manual': '手动范围'}.get(data['axis']['mode'], data['axis']['mode'])
-        title = f"{data['project']} | {data['item_label']} | {method_label} | {status_label}（{mode_label}）| 数据版本 {data['revision']}"
-        def human(value):
-            return '原文未注明（独立来源）' if value.startswith('原文未注明@') else value
-        subtitle = f'{sample}/{purpose_label}/{reporting_basis or "共用结果"} | {human(presentation)} | {study_label}/{human(study_id)} | {condition}'
-        if len(subtitle) > 120:
-            subtitle = subtitle[:117] + '…'
-        eff_title_font = FontProperties(fname=str(font_path), size=9.5 if len(subtitle) > 88 else 10.5) if font_path.exists() else FontProperties(size=9.5 if len(subtitle) > 88 else 10.5)
-        ax.set_title(title + '\n' + subtitle, fontproperties=eff_title_font, pad=10)
-        if unit:
-            y_label = unit
-        elif re.search(r'(?<![A-Za-z])pH(?![A-Za-z])', data['item_label'] or '', re.I):
-            y_label = 'pH（无量纲）'
+
+        study_zh = {'long_term': '长期', 'accelerated': '加速', 'stress': '影响因素', 'release': '放行'}.get(study, study)
+        study_disp = bilingual_label(study_zh, lang, sep='/')
+        item_disp = translate_qc_text(data['item_label'] or '', lang, sep=' / ').replace('\n', ' / ')
+        status_disp = (
+            'Adopted Value' if lang == 'en' else ('正式采用值 / Adopted' if lang == 'bilingual' else '正式采用值')
+        ) if view == 'adopted' else (
+            'Displayed Value' if lang == 'en' else ('展示值 / Displayed' if lang == 'bilingual' else '展示值')
+        )
+        # Avoid redundant method suffix when method is already part of item display label
+        if method_label and method_label.lower() not in item_disp.lower() and method_label.lower() != 'not_reported':
+            title = f"{data['project']} · {item_disp} ({method_label})"
         else:
-            y_label = '无量纲'
-        ax.set_ylabel(y_label, fontproperties=font)
-        ax.set_ylim(data['axis']['min'], data['axis']['max'])
-        x_label = '考察时间（天）' if time_unit=='D' else '考察时间（月）' if time_unit=='M' else '批次'
-        ax.set_xlabel(x_label, fontproperties=font, labelpad=6)
-        if time_unit=='release':
+            title = f"{data['project']} · {item_disp}"
+        if len(title) > 78:
+            title = title[:75] + '…'
+
+        from .controlled_docx import detect_orientation_from_entries
+        orient_disp = detect_orientation_from_entries(snapshot.get('entries', ()), snapshot, language=lang)
+
+        def _clean_dim(value):
+            s = str(value or '').strip()
+            if not s or s.startswith('原文未注明') or s in {'未注明', 'not_reported', '研究内显式对齐'}:
+                return ''
+            return s
+
+        sub_parts = [p for p in (sample, _clean_dim(presentation), study_disp, condition, orient_disp, f"{status_disp} (v{data['revision']})") if p]
+        subtitle = " | ".join(sub_parts)
+        if len(subtitle) > 125:
+            subtitle = subtitle[:122] + '…'
+
+        # Position Title and Subtitle explicitly in figure coordinates so they NEVER collide
+        fig.text(0.5, 0.962, title, fontproperties=title_font, color='#0f172a', ha='center', va='top')
+        fig.text(0.5, 0.902, subtitle, fontproperties=sub_font, color='#475569', ha='center', va='top')
+
+        if unit:
+            y_label = f"{item_disp[:24]} ({unit})" if len(item_disp) <= 24 else unit
+        elif re.search(r'(?<![A-Za-z])pH(?![A-Za-z])', data['item_label'] or '', re.I):
+            y_label = 'pH'
+        else:
+            y_label = 'Value' if lang == 'en' else ('数值 / Value' if lang == 'bilingual' else '数值')
+        ax.set_ylabel(y_label, fontproperties=font, color='#1e293b')
+        y_lo, y_hi = float(data['axis']['min']), float(data['axis']['max'])
+        if y_lo == y_hi:
+            pad_y = max(abs(y_lo) * 0.1, 0.5)
+            y_lo, y_hi = y_lo - pad_y, y_hi + pad_y
+        ax.set_ylim(y_lo, y_hi)
+
+        if time_unit == 'D':
+            x_label = bilingual_label('考察时间（天）', lang, sep=' / ')
+        elif time_unit == 'M':
+            x_label = bilingual_label('考察时间（月）', lang, sep=' / ')
+        else:
+            x_label = bilingual_label('批号', lang, sep=' / ')
+        ax.set_xlabel(x_label, fontproperties=font, labelpad=6, color='#1e293b')
+
+        if time_unit == 'release':
             ax.set_xticks(range(len(data['batches'])))
             ax.set_xticklabels(data['batches'], fontproperties=note_font, rotation=15 if len(data['batches']) > 4 else 0)
         else:
-            times = sorted({p['x'] for p in data['points']+data['omitted']})
+            times = sorted({p['x'] for p in data['points'] + data['omitted']})
             ax.set_xticks(times)
-            if len(times)==1:
-                ax.set_xlim(times[0]-.5,times[0]+.5)
-        ax.grid(alpha=.25, linestyle=':')
+            if time_unit == 'M':
+                ax.set_xticklabels([f"{int(t)}M" if lang == 'en' else f"{int(t)}月" if lang == 'zh' else f"{int(t)}M" for t in times], fontproperties=font)
+            elif time_unit == 'D':
+                ax.set_xticklabels([f"{int(t)}D" for t in times], fontproperties=font)
+            if len(times) == 1:
+                ax.set_xlim(times[0] - 0.5, times[0] + 0.5)
 
-        # Place legend cleanly outside the right plot border so it never overlaps curves or limit lines
+        # Clean publication-grade axes styling matching Intellective BIO PDF charts
+        ax.spines['top'].set_visible(False)
+        ax.spines['right'].set_visible(False)
+        ax.spines['left'].set_color('#64748b')
+        ax.spines['bottom'].set_color('#64748b')
+        ax.tick_params(colors='#334155', labelsize=9.0)
+        ax.grid(axis='y', alpha=0.4, linestyle='-', linewidth=0.6, color='#e2e8f0', zorder=0)
+        ax.grid(axis='x', visible=False)
+
         if legend_labels:
-            max_lbl_len = max(len(lbl) for lbl in legend_labels)
-            right_margin = 0.72 if max_lbl_len > 22 else 0.77
-            ax.legend(
-                prop=legend_font,
-                loc='upper left',
-                bbox_to_anchor=(1.015, 1.0),
-                borderaxespad=0.0,
-                frameon=True,
-                framealpha=0.92,
-                edgecolor='#cbd5e1',
-            )
+            if len(legend_labels) <= 5:
+                right_margin = 0.95
+                top_margin = 0.775
+                ax.legend(
+                    prop=legend_font,
+                    loc='lower center',
+                    bbox_to_anchor=(0.5, 1.015),
+                    ncol=min(4, len(legend_labels)),
+                    frameon=False,
+                    handlelength=2.4,
+                    columnspacing=1.6,
+                )
+            else:
+                max_lbl_len = max(len(lbl) for lbl in legend_labels)
+                right_margin = 0.72 if max_lbl_len > 22 else 0.78
+                top_margin = 0.825
+                ax.legend(
+                    prop=legend_font,
+                    loc='upper left',
+                    bbox_to_anchor=(1.02, 1.0),
+                    borderaxespad=0.0,
+                    frameon=True,
+                    facecolor='white',
+                    framealpha=0.95,
+                    edgecolor='#e2e8f0',
+                )
         else:
-            right_margin = 0.96
+            right_margin = 0.95
+            top_margin = 0.825
 
         if data['omitted']:
-            notes = ['未绘入数值曲线（不按 0 处理）：']
+            notes = ['未绘入数值曲线（不按 0 处理）/ Omitted non-numeric points:'] if lang != 'en' else ['Omitted non-numeric points:']
             for p in data['omitted'][:6]:
                 reason_zh = _OMITTED_REASON_ZH.get(p['reason'], p['reason'])
                 raw_text = str(p['raw']).replace('\n', ' ')
-                line = f"  · {p['batch']} {p['time']}：{raw_text}（{reason_zh}）"
+                line = f"  · {p['batch']} {p['time']}: {raw_text} ({reason_zh})"
                 if len(line) > 105:
                     line = line[:102] + '…'
                 notes.append(line)
             if len(data['omitted']) > 6:
-                notes.append(f"  ……共 {len(data['omitted'])} 条，完整明细见随附清单（manifest JSON）")
+                notes.append(f"  ……共 {len(data['omitted'])} 条 / {len(data['omitted'])} total (see manifest JSON)")
             caption = '\n'.join(notes)
         else:
-            caption = '说明：仅绘制已确认的精确数值结果；缺失时间点保持断线留白，不按 0 处理。'
+            caption = (
+                'Note: Plotted using confirmed numeric results only; missing timepoints remain disconnected.'
+                if lang == 'en'
+                else '说明：仅绘制已确认精确数值结果；缺失时间点保持断线留白，不按 0 处理。 / Confirmed numeric values only; missing points stay disconnected.'
+                if lang == 'bilingual'
+                else '说明：仅绘制已确认的精确数值结果；缺失时间点保持断线留白，不按 0 处理。'
+            )
         if data['unresolved_worksheet_count']:
-            caption += f"\n另有 {data['unresolved_worksheet_count']} 张未完成解析的源工作表（未计入正式事实，详见来源状态）。"
+            caption += f"\n另有 {data['unresolved_worksheet_count']} 张未完成解析的源工作表（未计入正式事实）。"
 
         caption_lines = len(caption.splitlines())
-        bottom_margin = min(0.44, max(0.18, 0.115 + 0.029 * caption_lines))
-        fig.subplots_adjust(left=0.09, right=right_margin, top=0.86, bottom=bottom_margin)
-        fig.text(0.02, 0.018, caption, fontproperties=note_font, va='bottom', ha='left', color='#334155')
-        fig.savefig(path, dpi=140, metadata={'Description':encoded(data)})
+        bottom_margin = min(0.42, max(0.17, 0.115 + 0.028 * caption_lines))
+        fig.subplots_adjust(left=0.09, right=right_margin, top=top_margin, bottom=bottom_margin)
+        fig.text(0.03, 0.018, caption, fontproperties=note_font, va='bottom', ha='left', color='#475569')
+        fig.savefig(path, dpi=200, facecolor='white', edgecolor=fig.patch.get_edgecolor(), metadata={'Description': encoded(data)})
     finally:
         plt.close(fig)
     from PIL import Image
@@ -241,7 +383,7 @@ def write_png(path,snapshot,view='adopted',aligned_fields=()):
         img.verify()
     with Image.open(path) as img:
         if json.loads(img.info['Description']) != json.loads(encoded(data)):
-            raise WorkflowError('image_verification_failed','PNG范围/快照元数据反读不一致。',409)
-    manifest = {**data,'sha256':hashlib.sha256(Path(path).read_bytes()).hexdigest()}
-    Path(path).with_suffix('.json').write_text(encoded(manifest),encoding='utf-8')
+            raise WorkflowError('image_verification_failed', 'PNG范围/快照元数据反读不一致。', 409)
+    manifest = {**data, 'sha256': hashlib.sha256(Path(path).read_bytes()).hexdigest()}
+    Path(path).with_suffix('.json').write_text(encoded(manifest), encoding='utf-8')
     return manifest

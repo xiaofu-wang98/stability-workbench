@@ -65,6 +65,12 @@ export interface SampleEntry {
   presentation: string;
   packaging: string;
   purpose: string;
+  process_scale?: string;
+  batch_phase?: string;
+  product_name?: string;
+  manufacture_date?: string;
+  expiry_date?: string;
+  storage_condition?: string;
   source: string;
   created_at: string;
   deleted_at: string | null;
@@ -146,6 +152,7 @@ export interface Worksheet extends WorksheetSummary {
   protocol_number?: string;
   specification_text?: string;
   storage_location?: string;
+  header_remark?: string;
   legacy_location?: string;
   invalidated_release_rows?: string[];
   stopped_checks?: { row_id: string; point_ids: string[]; basis: string }[];

@@ -209,10 +209,88 @@ const itemOptions = computed(() => {
 });
 const pointText = ref('');
 const material = ref('');
-const formValues = ref<Record<string, string>>({ presentation: '', start_date: '', equipment: '', product_name: '', protocol_number: '', specification_text: '', storage_location: '', study_id: '', study: '', orientation: '', purpose: 'unknown', reporting_basis: '', name: '', basis: '', material_stage: '', packaging: '' });
+const formValues = ref<Record<string, string>>({ presentation: '', start_date: '', equipment: '', product_name: '', protocol_number: '', specification_text: '', storage_location: '', header_remark: '', study_id: '', study: '', orientation: '', purpose: 'unknown', reporting_basis: '', name: '', basis: '', material_stage: '', packaging: '' });
 const detailsOpen = ref(false);
 const conditionValue = ref('');
 const locationValue = ref('');
+
+// SME #2: Multi-study & multi-batch creation support (single/multi batch × long_term/accelerated/stress + header_remark)
+type StudyTypeKey = 'long_term' | 'accelerated' | 'stress';
+type StudyPlanCard = {
+  key: string;
+  study: StudyTypeKey;
+  condition: string;
+  orientation: string;
+  pointsText: string;
+  name: string;
+  header_remark: string;
+  excluded: Record<string, string[]>;
+};
+const isMultiCreateMode = computed(() => !seedSlot && !draftId && !copyId && !resumed);
+function defaultConditionFor(st: StudyTypeKey, mat: string): string {
+  if (st === 'long_term') return mat === 'DS' ? '-80℃±10℃' : '5℃±3℃';
+  if (st === 'accelerated') return mat === 'DS' ? '5℃±3℃' : '25℃±2℃ · 60%RH±5%RH';
+  return mat === 'DS' ? '25℃±2℃ · 60%RH±5%RH' : '40℃±2℃ · 75%RH±5%RH';
+}
+function defaultPointsFor(st: StudyTypeKey): string {
+  if (st === 'long_term') return '0M, 3M, 6M, 9M, 12M, 18M, 24M, 36M';
+  if (st === 'accelerated') return '0M, 1M, 3M, 6M';
+  return '0M, 1M, 2M, 3M';
+}
+function defaultRemarkFor(st: StudyTypeKey): string {
+  if (st === 'long_term') return '长期稳定性考察，0M 数据引用放行检测结果（入箱间隔不超过 1 个月）。';
+  if (st === 'accelerated') return '加速稳定性考察，0M 数据引用放行检测结果。';
+  return '强力破坏/影响因素考察。';
+}
+function makeStudyCard(st: StudyTypeKey): StudyPlanCard {
+  return {
+    key: 'sp_' + crypto.randomUUID(),
+    study: st,
+    condition: defaultConditionFor(st, material.value),
+    orientation: '',
+    pointsText: defaultPointsFor(st),
+    name: '',
+    header_remark: defaultRemarkFor(st),
+    excluded: {},
+  };
+}
+const studyPlans = ref<StudyPlanCard[]>([makeStudyCard('long_term')]);
+const activeStudyPlanIdx = ref(0);
+const activeStudyPlan = computed(() => studyPlans.value[activeStudyPlanIdx.value] ?? studyPlans.value[0]);
+const batchCreatedSheets = ref<{ id: string; name: string; batch: string; study: string; condition: string }[]>([]);
+const parsedBatches = computed(() =>
+  suggestedBatch.value.split(/[\r\n,，;；]+/).map(s => s.trim()).filter(Boolean),
+);
+function toggleStudyTypeCard(st: StudyTypeKey, checked: boolean) {
+  if (checked) {
+    if (!studyPlans.value.some(c => c.study === st)) {
+      studyPlans.value.push(makeStudyCard(st));
+      activeStudyPlanIdx.value = studyPlans.value.length - 1;
+    }
+  } else if (studyPlans.value.length > 1) {
+    studyPlans.value = studyPlans.value.filter(c => c.study !== st);
+    if (!studyPlans.value.length) studyPlans.value = [makeStudyCard('long_term')];
+    if (activeStudyPlanIdx.value >= studyPlans.value.length) activeStudyPlanIdx.value = studyPlans.value.length - 1;
+  }
+}
+function addStudyPlanCard(st: StudyTypeKey = 'long_term') {
+  studyPlans.value.push(makeStudyCard(st));
+  activeStudyPlanIdx.value = studyPlans.value.length - 1;
+}
+function removeStudyPlanCard(idx: number) {
+  if (studyPlans.value.length <= 1) return;
+  studyPlans.value.splice(idx, 1);
+  if (activeStudyPlanIdx.value >= studyPlans.value.length) activeStudyPlanIdx.value = studyPlans.value.length - 1;
+}
+function setCardTemp(card: StudyPlanCard, temp: string) {
+  const parts = card.condition.split(/\s*·\s*/).filter(Boolean);
+  card.condition = [temp, ...parts.filter(part => !/^-?\d+(?:\.\d+)?\s*(?:℃|°C)/i.test(part))].join(' · ');
+}
+function toggleCardCond(card: StudyPlanCard, val: string) {
+  const parts = card.condition.split(/\s*·\s*/).filter(Boolean);
+  card.condition = (parts.includes(val) ? parts.filter(p => p !== val) : [...parts.filter(p => !val.includes('RH') || !p.includes('RH')), val]).join(' · ');
+}
+
 const requiresHeaderBasis = computed(() => seedSlot
   ? metadataConfirmed.value && Boolean(locationValue.value || headerFields.some(field => formValues.value[field]?.trim()))
   : additionalHeaderFields.some(field => formValues.value[field]?.trim()));
@@ -235,8 +313,12 @@ function dismissCandidate(name: string) {
     dismissedCandidates.value.push(name);
   }
 }
-const templatePoints = computed(() => pointText.value.split(/[\s,，、]+/).filter(Boolean));
+const templatePoints = computed(() => {
+  const raw = isMultiCreateMode.value ? (activeStudyPlan.value?.pointsText ?? '') : pointText.value;
+  return raw.split(/[\s,，、]+/).filter(Boolean);
+});
 const excluded = ref<Record<string, string[]>>({});
+const activeExcluded = computed(() => (isMultiCreateMode.value ? (activeStudyPlan.value?.excluded ?? {}) : excluded.value));
 const commonItems = ['肽图', 'SEC', 'CE-SDS', '电荷变异体', '效价', '生物学活性', '蛋白浓度', '外观', '颜色', '澄清度', 'pH', '内毒素'];
 const materialItems: Record<string, string[]> = {
   DS: [...commonItems, '微生物限度'],
@@ -252,6 +334,22 @@ const candidateNames = computed(() => materialItems[material.value] ? [
 const candidates = computed(() => (configuration.value?.config.items ?? []).filter(item =>
   candidateNames.value.some(name =>
     (item.label + ' ' + item.method).toLowerCase().includes(name.toLowerCase()))));
+// SME #1: Check ALL selected items (including customItems quoted from SpecificationPicker!), never leave stale '肽图' placeholders
+const unmatchedCandidateNames = computed(() => {
+  const allPool = [
+    ...(configuration.value?.config.items ?? []),
+    ...customItems.value,
+    ...(seed.value?.items ?? []),
+  ];
+  const activeTexts = allPool
+    .filter(it => selected.value.includes(it.id))
+    .map(it => (it.label + ' ' + it.method).toLowerCase());
+  return candidateNames.value.filter(name =>
+    !dismissedCandidates.value.includes(name)
+    && !activeTexts.some(t => t.includes(name.toLowerCase()))
+    && !candidates.value.some(it => selected.value.includes(it.id) && (it.label + ' ' + it.method).toLowerCase().includes(name.toLowerCase())),
+  );
+});
 function chooseMaterial(event: Event) {
   if (matrix.value || copied.value || seedSlot) return;
   material.value = (event.target as HTMLSelectElement).value;
@@ -337,15 +435,30 @@ function editPoint(index: number, label: string) {
   if (old === label) return;
   if (label) points[index] = label;
   else points.splice(index, 1);
-  if (label && excluded.value[old] && !excluded.value[label]) excluded.value[label] = excluded.value[old];
-  delete excluded.value[old];
-  pointText.value = points.join(', ');
+  const exclTarget = isMultiCreateMode.value && activeStudyPlan.value ? activeStudyPlan.value.excluded : excluded.value;
+  if (label && exclTarget[old] && !exclTarget[label]) exclTarget[label] = exclTarget[old];
+  delete exclTarget[old];
+  if (isMultiCreateMode.value && activeStudyPlan.value) {
+    activeStudyPlan.value.pointsText = points.join(', ');
+  } else {
+    pointText.value = points.join(', ');
+  }
 }
 function toggleRequired(label: string, item: string, enabled: boolean) {
-  const ids = new Set(excluded.value[label] ?? []);
+  const exclTarget = isMultiCreateMode.value && activeStudyPlan.value ? activeStudyPlan.value.excluded : excluded.value;
+  const ids = new Set(exclTarget[label] ?? []);
   if (enabled) ids.delete(item);
   else ids.add(item);
-  excluded.value[label] = [...ids];
+  exclTarget[label] = [...ids];
+}
+function addNextPoint() {
+  const next = [0, 3, 6, 9, 12, 18, 24, 36].map(n => n + 'M').find(lbl => !templatePoints.value.includes(lbl))
+    || (Math.max(0, ...templatePoints.value.map(lbl => Number.parseInt(lbl) || 0)) + 1) + 'M';
+  if (isMultiCreateMode.value && activeStudyPlan.value) {
+    activeStudyPlan.value.pointsText += (activeStudyPlan.value.pointsText ? ', ' : '') + next;
+  } else {
+    pointText.value += (pointText.value ? ', ' : '') + next;
+  }
 }
 function prefillPoints(points: { label: string; items: string[] }[]) {
   pointText.value = points.map(point => point.label).join(', ');
@@ -633,19 +746,11 @@ async function save(event: Event) {
     if (!items.length) throw new Error('请选择至少一个应检项目。');
     const incomplete = customItems.value.find(item => items.includes(item.id) && (!item.label.trim() || !item.method.trim()));
     if (incomplete) throw new Error('请编辑检项“' + (incomplete.label || '未命名') + '”，补全名称和检测方法；也可先保存草稿。');
-    const points = templatePoints.value.map(text => {
-      const match = /^(\d+)([MD])$/i.exec(text);
-      if (!match) throw new Error('请使用 0M、3M 或 7D 这样的时间点格式。');
-      return { ...seed.value?.point_metadata?.[text], amount: Number(match[1]), unit: match[2].toUpperCase(),
-        required_items: items.filter(item => !excluded.value[text]?.includes(item)) };
-    });
     const { start_date, basis } = data;
     const saveMetadata = !seedSlot || Boolean(data.confirm_header_metadata);
     const metadata = Object.fromEntries(headerFields.map(field => [field, saveMetadata ? data[field] : '']));
     const preview = metadataPreview.value;
     const useSource = preview && headerFields.some(field => metadata[field] && metadata[field] === preview[field]);
-    const name = data.name || data.batch;
-    const identity = Object.fromEntries(['batch', 'sample_type', 'presentation', 'study', 'study_id', 'condition', 'orientation', 'purpose', 'reporting_basis'].map(key => [key, data[key]]));
     const item_standards: Record<string, { specification_id: string; table: number; row: number }[]> = {};
     for (const [id, links] of Object.entries(seed.value?.item_standards || {})) {
       if (items.includes(id)) item_standards[id] = [...links];
@@ -658,20 +763,99 @@ async function save(event: Event) {
         });
       }
     }
-    const body = { name, start_date, basis, identity, items, points, custom_items: customItems.value.filter(item => items.includes(item.id)), ...metadata,
+    const baseCommon = {
+      start_date,
+      basis,
+      items,
+      custom_items: customItems.value.filter(item => items.includes(item.id)),
+      ...metadata,
       ...(useSource ? { metadata_fingerprint: preview.metadata_fingerprint } : {}),
       row_criteria: Object.fromEntries(Object.entries(rowCriteria.value).filter(([id]) => items.includes(id))),
       item_standards: Object.fromEntries(Object.entries(item_standards).map(([id, links]) =>
         [id, [...new Map(links.map(link => [standardKey(link), link])).values()]])),
+      ...(data.material_stage ? { material_stage: data.material_stage, packaging: data.packaging || '' } : {}),
+    };
+
+    // SME #2: Multi-study & multi-batch creation loop (handles single batch × 1 study seamlessly too!)
+    if (isMultiCreateMode.value) {
+      const batches = parsedBatches.value;
+      if (!batches.length) throw new Error('请至少填写一个样品批号。');
+      if (!studyPlans.value.length) throw new Error('请至少勾选或添加一组稳定性研究条件。');
+      const studyZhMap: Record<StudyTypeKey, string> = { long_term: '长期', accelerated: '加速', stress: '强力破坏' };
+      const created: { id: string; name: string; batch: string; study: string; condition: string }[] = [];
+      for (const batchItem of batches) {
+        for (const card of studyPlans.value) {
+          if (!card.condition.trim()) throw new Error(`请为「${studyZhMap[card.study]}」研究表填写考察条件。`);
+          const cardPts = card.pointsText.split(/[\s,，、]+/).filter(Boolean);
+          if (!cardPts.length) throw new Error(`请为「${studyZhMap[card.study]}」研究表填写至少一个时间点。`);
+          const points = cardPts.map(text => {
+            const match = /^(\d+)([MD])$/i.exec(text);
+            if (!match) throw new Error('请使用 0M、3M 或 7D 这样的时间点格式。');
+            return { amount: Number(match[1]), unit: match[2].toUpperCase(),
+              required_items: items.filter(item => !card.excluded[text]?.includes(item)) };
+          });
+          const sheetName = card.name.trim()
+            ? (batches.length > 1 ? `${batchItem} · ${card.name.trim()}` : card.name.trim())
+            : `${batchItem} · ${material.value || ''}${studyZhMap[card.study]}${card.orientation ? card.orientation : ''} · ${card.condition.trim()}`;
+          const identity = {
+            batch: batchItem,
+            sample_type: data.sample_type,
+            presentation: data.presentation,
+            study: card.study,
+            study_id: data.study_id,
+            condition: card.condition.trim(),
+            orientation: card.orientation,
+            purpose: data.purpose || 'unknown',
+            reporting_basis: data.reporting_basis || '',
+          };
+          const body = {
+            ...baseCommon,
+            name: sheetName,
+            identity,
+            points,
+            header_remark: card.header_remark.trim(),
+            ...(linkedSample.value && batches.length === 1 ? { sample_id: linkedSample.value.id } : {}),
+          };
+          const res = await post<{ id: string }>('/projects/' + encodeURIComponent(project.value) + '/worksheets', {
+            ...body, idempotency_key: crypto.randomUUID(),
+          });
+          created.push({ id: res.id, name: sheetName, batch: batchItem, study: studyZhMap[card.study], condition: card.condition.trim() });
+        }
+      }
+      savedPlan = '';
+      ctx.recordProjectVisit(project.value);
+      if (created.length === 1) {
+        ctx.markJustCreatedSheet(created[0].id);
+        await router.push('/worksheets/' + encodeURIComponent(created[0].id));
+      } else {
+        batchCreatedSheets.value = created;
+      }
+      return;
+    }
+
+    const points = templatePoints.value.map(text => {
+      const match = /^(\d+)([MD])$/i.exec(text);
+      if (!match) throw new Error('请使用 0M、3M 或 7D 这样的时间点格式。');
+      return { ...seed.value?.point_metadata?.[text], amount: Number(match[1]), unit: match[2].toUpperCase(),
+        required_items: items.filter(item => !excluded.value[text]?.includes(item)) };
+    });
+    const name = data.name || data.batch;
+    const identity = Object.fromEntries(['batch', 'sample_type', 'presentation', 'study', 'study_id', 'condition', 'orientation', 'purpose', 'reporting_basis'].map(key => [key, data[key]]));
+    const body = {
+      ...baseCommon,
+      name,
+      identity,
+      points,
+      header_remark: (formValues.value.header_remark || '').trim(),
       ...(seedSlot ? { seed_slot_id: seedSlot } : {}),
       ...(linkedSample.value || seed.value?.identity.sample_id ? { sample_id: linkedSample.value?.id || seed.value?.identity.sample_id } : {}),
-      ...(data.material_stage ? { material_stage: data.material_stage, packaging: data.packaging || '' } : {}),
       ...(resumed ? { worksheet_draft_id: resumed } : {}),
       ...(draftId ? { protocol_draft_id: draftId, protocol_table: matrix.value?.table,
         protocol_row_items: Object.fromEntries(Object.entries(rowItems.value).map(([row, ids]) =>
           [row, ids.filter(id => items.includes(id))])) } : {}),
       ...(copied.value ? { copy_source_id: copyId, copy_source_plan_version: copied.value.plan_version,
-        copy_standards: Boolean(data.copy_standards) } : {}) };
+        copy_standards: Boolean(data.copy_standards) } : {}),
+    };
     const fingerprint = JSON.stringify([project.value, body]);
     if (lastAttempt?.body !== fingerprint) lastAttempt = { body: fingerprint, key: crypto.randomUUID() };
     const result = await post<{ id: string }>('/projects/' + encodeURIComponent(project.value) + '/worksheets', {
@@ -852,7 +1036,9 @@ async function save(event: Event) {
           :options="projects.map(p => ({ value: p.project, label: p.project + (p.name ? ' · ' + p.name : '') }))" /></div>
         <label>产品中英文名称 <textarea name="product_name" v-model="formValues.product_name" maxlength="500" rows="2"
           placeholder="待确认"></textarea></label>
-        <label>批号 <input name="batch" v-model="suggestedBatch" :readonly="Boolean(linkedSample)" required placeholder="例如：20260301"></label>
+        <label>{{ isMultiCreateMode ? '批号（单批直接填；多批次用逗号分隔）' : '批号' }}
+          <input name="batch" v-model="suggestedBatch" :readonly="Boolean(linkedSample)" required :placeholder="isMultiCreateMode ? '单批如 IP501ADCC20261101；多批如 FX0101, FX0102, FX0103' : '例如：20260301'">
+        </label>
         <label>材料类别 <select name="sample_type" v-model="material" @change="chooseMaterial" required><option value="">请选择</option><option value="DS">原液</option><option value="DP">制剂</option><option value="placebo">安慰剂</option></select></label>
         <template v-if="!linkedSample && !seed?.identity.sample_id && projects.find(item => item.project === project)?.purpose !== 'sandbox'">
           <label>材料阶段 <input name="material_stage" v-model="formValues.material_stage" required maxlength="250" placeholder="如裸抗、ADC、参考品" :aria-describedby="formValues.purpose === 'reference' ? 'reference-material-stage' : undefined">
@@ -869,29 +1055,88 @@ async function save(event: Event) {
           <label v-for="field in additionalHeaderFields.slice(1)" :key="field">{{ headerFieldLabels[field] }}
             <input :name="field" v-model="formValues[field]" maxlength="500" placeholder="待确认">
           </label>
-          <div class="wide form-section-banner"><span>②</span> 考察类型、条件与开展地点</div>
-          <fieldset class="header-options wide">
-            <legend>稳定性类型</legend>
-            <label v-for="[value, label] in [['long_term', '长期'], ['accelerated', '加速'], ['stress', '强力破坏']]" :key="value">
-              <input type="radio" name="study" :value="value" v-model="formValues.study" required>{{ label }}
-            </label>
-          </fieldset>
-          <fieldset class="header-options wide">
-            <legend>考察条件</legend>
-            <div class="header-choices">
-              <button v-for="value in temperatureOptions" :key="value" type="button"
-                :aria-pressed="conditionParts.includes(value)" @click="chooseTemperature(value)">{{ value }}</button>
-              <label v-for="value in conditionOptions" :key="value">
-                <input type="checkbox" :checked="conditionParts.includes(value)" @change="toggleCondition(value)">{{ value }}
-              </label>
+          <div class="wide form-section-banner"><span>②</span> 考察类型、条件、表头备注与开展地点</div>
+
+          <!-- SME #2: Multi-study checkboxes + per-study card with condition, points, orientation & clear header_remark -->
+          <template v-if="isMultiCreateMode">
+            <fieldset class="header-options wide">
+              <legend>稳定性类型（支持同时勾选长期 + 加速 + 强力破坏一键批量建表）</legend>
+              <div class="header-choices" style="justify-content: space-between;">
+                <div class="header-choices">
+                  <label v-for="[val, lbl] in ([['long_term', '长期稳定性'], ['accelerated', '加速稳定性'], ['stress', '强力破坏']] as [StudyTypeKey, string][])" :key="val">
+                    <input type="checkbox" :checked="studyPlans.some(c => c.study === val)" @change="toggleStudyTypeCard(val, ($event.target as HTMLInputElement).checked)"> {{ lbl }}
+                  </label>
+                </div>
+                <NButton size="small" secondary @click="addStudyPlanCard('long_term')">+ 添加一张考察表（如倒置/第二条件）</NButton>
+              </div>
+              <p v-if="parsedBatches.length > 0" style="margin: 8px 0 0; font-size: 12.5px; color: var(--brand);">
+                当前将批量生成：<strong>{{ parsedBatches.length }} 个批号 × {{ studyPlans.length }} 组考察条件 = {{ parsedBatches.length * studyPlans.length }} 张研究表</strong>
+              </p>
+            </fieldset>
+
+            <div v-for="(card, cIdx) in studyPlans" :key="card.key" class="wide study-plan-card">
+              <div class="study-plan-card-head">
+                <strong>表 {{ cIdx + 1 }}：{{ card.study === 'long_term' ? '长期稳定性' : card.study === 'accelerated' ? '加速稳定性' : '强力破坏' }}</strong>
+                <div style="display: flex; gap: 8px; align-items: center;">
+                  <select v-model="card.study" aria-label="研究表类型" style="padding: 3px 8px;">
+                    <option value="long_term">长期稳定性</option>
+                    <option value="accelerated">加速稳定性</option>
+                    <option value="stress">强力破坏</option>
+                  </select>
+                  <NButton v-if="studyPlans.length > 1" size="tiny" tertiary type="error" @click="removeStudyPlanCard(cIdx)">移除此表</NButton>
+                </div>
+              </div>
+              <div class="header-choices" style="margin: 6px 0;">
+                <button v-for="tVal in temperatureOptions" :key="tVal" type="button" :aria-pressed="card.condition.includes(tVal)" @click="setCardTemp(card, tVal)">{{ tVal }}</button>
+                <label v-for="cVal in conditionOptions" :key="cVal">
+                  <input type="checkbox" :checked="card.condition.includes(cVal)" @change="toggleCardCond(card, cVal)"> {{ cVal }}
+                </label>
+              </div>
+              <div class="fields" style="margin-top: 6px;">
+                <label>考察条件（必填） <input v-model="card.condition" placeholder="如：-80℃±10℃ 或 5℃±3℃" /></label>
+                <label>放置方向
+                  <select v-model="card.orientation">
+                    <option value="">方向未注明</option>
+                    <option value="正置">正置</option>
+                    <option value="倒置">倒置</option>
+                    <option value="平放">平放</option>
+                  </select>
+                </label>
+                <label>考察时间点 <input v-model="card.pointsText" placeholder="0M, 3M, 6M, 12M" /></label>
+                <label>表名称（可选） <input v-model="card.name" placeholder="留空自动按批号+类型+条件命名" /></label>
+                <label class="wide">表头备注（清晰说明 0M 引用、放样/分装或特殊条件）
+                  <input v-model="card.header_remark" maxlength="1000" placeholder="如：长期稳定性考察，0M引用放行检测数据" />
+                </label>
+              </div>
             </div>
-            <label class="header-custom">条件 <input name="condition" v-model="conditionValue" required placeholder="可直接修改或填写其他条件"></label>
-            <div class="header-choices" role="group" aria-label="放置方向">
-              <label v-for="value in ['', '正置', '倒置', '平放']" :key="value">
-                <input type="radio" name="orientation" :value="value" v-model="formValues.orientation">{{ value || '方向未注明' }}
+          </template>
+
+          <template v-else>
+            <fieldset class="header-options wide">
+              <legend>稳定性类型</legend>
+              <label v-for="[value, label] in [['long_term', '长期'], ['accelerated', '加速'], ['stress', '强力破坏']]" :key="value">
+                <input type="radio" name="study" :value="value" v-model="formValues.study" required>{{ label }}
               </label>
-            </div>
-          </fieldset>
+            </fieldset>
+            <fieldset class="header-options wide">
+              <legend>考察条件</legend>
+              <div class="header-choices">
+                <button v-for="value in temperatureOptions" :key="value" type="button"
+                  :aria-pressed="conditionParts.includes(value)" @click="chooseTemperature(value)">{{ value }}</button>
+                <label v-for="value in conditionOptions" :key="value">
+                  <input type="checkbox" :checked="conditionParts.includes(value)" @change="toggleCondition(value)">{{ value }}
+                </label>
+              </div>
+              <label class="header-custom">条件 <input name="condition" v-model="conditionValue" required placeholder="可直接修改或填写其他条件"></label>
+              <div class="header-choices" role="group" aria-label="放置方向">
+                <label v-for="value in ['', '正置', '倒置', '平放']" :key="value">
+                  <input type="radio" name="orientation" :value="value" v-model="formValues.orientation">{{ value || '方向未注明' }}
+                </label>
+              </div>
+            </fieldset>
+            <label class="wide">表头备注 <input name="header_remark" v-model="formValues.header_remark" maxlength="1000" placeholder="填写表头备注（如 0M 引用放行数据、特殊考察说明等）" /></label>
+          </template>
+
           <fieldset class="header-options wide">
             <legend>稳定性开展地点</legend>
             <div class="header-choices">
@@ -925,7 +1170,21 @@ async function save(event: Event) {
             <NButton @click="insertPurityGroup('nr')">加入 NR CE-SDS 两行</NButton>
             <NButton @click="insertPurityGroup('sec')">加入 SEC-HPLC 三行</NButton>
             <NButton v-if="removedItem" @click="undoRemoveItem">撤销移除</NButton>
-            <NButton @click="pointText += (pointText ? ', ' : '') + ([0,3,6,9,12,18,24,36].map(n => n + 'M').find(label => !templatePoints.includes(label)) || (Math.max(0, ...templatePoints.map(label => Number.parseInt(label) || 0)) + 1) + 'M')">添加时间点</NButton>
+            <NButton @click="addNextPoint">添加时间点</NButton>
+          </div>
+          <!-- Multi-study tab switcher for independent per-study timepoint checkmarks -->
+          <div v-if="isMultiCreateMode && studyPlans.length > 1" class="origin-pills" style="margin-bottom: 10px;">
+            <span style="font-size: 13px; font-weight: 600; color: var(--text-secondary); align-self: center;">配置各表时间点应检矩阵：</span>
+            <button
+              v-for="(card, idx) in studyPlans"
+              :key="card.key"
+              type="button"
+              class="origin-pill"
+              :class="{ active: activeStudyPlanIdx === idx }"
+              @click="activeStudyPlanIdx = idx"
+            >
+              表 {{ idx + 1 }} · {{ card.study === 'long_term' ? '长期' : card.study === 'accelerated' ? '加速' : '强力破坏' }}（{{ card.condition || '未填条件' }}）
+            </button>
           </div>
           <p v-if="seed?.standard_candidate_count && !seed.items.length">
             此标准已识别 {{ seed.standard_candidate_count }} 条候选条款，当前项目没有已确认的关联检项。请在下方对照原文选择本表条款，或返回质量标准页登记项目检项。
@@ -945,15 +1204,17 @@ async function save(event: Event) {
               <NButton @click="editingItem = undefined">取消</NButton>
             </div>
           </div>
-          <details v-if="candidateNames.length" class="template-candidates">
-            <summary>{{ material === 'DS' ? '原液' : material === 'DP' ? '制剂' : '通用' }}常用检项</summary>
-            <p>{{ (materialItems[material] ?? commonItems).join('、') }}。</p>
-            <p v-if="material === 'DS' || material === 'DP'">ADC 项目按需添加：{{ projectSpecific.join('、') }}。</p>
-            <template v-if="material === 'DP'">
-              <p>冻干制剂按需添加：{{ freezeDriedItems.join('、') }}。</p>
-              <p>预充笔按需添加：{{ injectionDeviceItems.join('、') }}。</p>
-            </template>
-            <p>可在表中配置候选检项，或直接插入检项行。</p>
+          <!-- SME #1: Candidate quick-add chips stay neatly in this collapsible bar and NEVER pollute the matrix table with incomplete '肽图' rows! -->
+          <details v-if="unmatchedCandidateNames.length" class="template-candidates">
+            <summary>{{ material === 'DS' ? '原液' : material === 'DP' ? '制剂' : '通用' }}常用检项快捷添加（{{ unmatchedCandidateNames.length }} 项未加入）</summary>
+            <div class="header-choices" style="margin-top: 8px;">
+              <button
+                v-for="name in unmatchedCandidateNames"
+                :key="'chip-' + name"
+                type="button"
+                @click="insertItem(name, name === '肽图' ? 'RP-UPLC法' : '')"
+              >+ {{ name }}</button>
+            </div>
           </details>
           <div class="matrix"><table>
             <thead><tr><th rowspan="2">检验项目</th><th rowspan="2">可接受标准</th>
@@ -964,21 +1225,9 @@ async function save(event: Event) {
                 <NButton text :aria-label="'移除时间点 ' + label" @click="editPoint(index, '')">移除</NButton>
               </th></tr></thead>
             <tbody>
-            <tr v-if="!selected.length && !candidateNames.length">
-              <th scope="row" class="template-option">检验项目</th>
-              <td class="template-option">选择原液或制剂查看候选</td>
-              <td v-for="(_, index) in templatePoints" :key="index"></td>
-            </tr>
-            <tr v-for="name in candidateNames.filter(name => !dismissedCandidates.includes(name) && !candidates.some(item => (item.label + ' ' + item.method).toLowerCase().includes(name.toLowerCase())))" :key="'candidate-' + name">
-              <th scope="row" class="template-option">{{ name }}
-                <div class="row-actions">
-                  <NButton text size="tiny" style="color: #909399;" :aria-label="'不纳入候选 ' + name" @click="dismissCandidate(name)">忽略/删除</NButton>
-                </div>
-              </th>
-              <td class="template-option">
-                <NButton text @click="insertItem(name, name === '肽图' ? 'RP-UPLC 法 / RP-UPLC Method' : '')">配置此检项</NButton>
-                <NButton text size="tiny" style="color: #909399; margin-left: 8px;" @click="dismissCandidate(name)">不纳入</NButton>
-              </td>
+            <tr v-if="!selected.length">
+              <th scope="row" class="template-option">尚未添加检验项目</th>
+              <td class="template-option">请点击上方「引用质量标准」「一键添加项目全部字典检项」或「插入检项行」</td>
               <td v-for="(_, index) in templatePoints" :key="index"></td>
             </tr>
             <tr v-for="(id, index) in selected" :key="id">
@@ -1004,9 +1253,9 @@ async function save(event: Event) {
                 <NButton text @click="standardTarget = id; showSpecifications = true">关联标准条款</NButton>
               </td>
               <td v-for="(label, index) in templatePoints" :key="index">
-                <label class="required-cell"><input type="checkbox" :checked="!excluded[label]?.includes(id)"
+                <label class="required-cell"><input type="checkbox" :checked="!activeExcluded[label]?.includes(id)"
                   @change="toggleRequired(label, id, ($event.target as HTMLInputElement).checked)">
-                  {{ excluded[label]?.includes(id) ? '不要求' : '应检' }}</label>
+                  {{ activeExcluded[label]?.includes(id) ? '不要求' : '应检' }}</label>
               </td>
             </tr></tbody>
           </table></div>
@@ -1026,8 +1275,27 @@ async function save(event: Event) {
         <label v-if="seed?.source_timepoints?.length" class="wide review"><input name="reviewed_history" type="checkbox" required>已对照原件或方案核对各时间点的应检范围。</label>
         <label v-if="copied?.has_standards" class="wide review"><input name="copy_standards" type="checkbox">已核对标准仍适用，沿用来源表标准</label>
         <div class="wide entry-actions">
-          <NButton attr-type="submit" type="primary" :loading="busy">创建研究表</NButton>
+          <NButton attr-type="submit" type="primary" :loading="busy">
+            {{ isMultiCreateMode && parsedBatches.length * studyPlans.length > 1 ? `批量创建 ${parsedBatches.length * studyPlans.length} 张研究表` : '创建研究表' }}
+          </NButton>
           <NButton :disabled="busy || !setupReady" @click="saveDraft">保存草稿</NButton>
+        </div>
+        <div v-if="batchCreatedSheets.length" class="wide" style="margin-top: 12px;">
+          <NAlert type="success" :title="`已成功批量创建 ${batchCreatedSheets.length} 张稳定性研究表`">
+            <ul style="margin: 6px 0 10px; padding-left: 18px;">
+              <li v-for="s in batchCreatedSheets" :key="s.id">
+                <RouterLink :to="'/worksheets/' + encodeURIComponent(s.id)">{{ s.name }}</RouterLink>
+                （{{ s.batch }} · {{ s.study }} · {{ s.condition }}）
+              </li>
+            </ul>
+            <NButton
+              type="primary"
+              size="small"
+              @click="router.push({ path: '/deliveries', query: { project, format: 'protocol', worksheets: batchCreatedSheets.map(s => s.id).join(',') } })"
+            >
+              直接用这些研究表生成受控稳定性方案 Word →
+            </NButton>
+          </NAlert>
         </div>
         <p v-if="draftLink" role="status" class="wide">待补全计划已保存。<a :href="draftLink">重新打开已保存版本</a></p>
         <div v-if="draftLink" class="wide">
@@ -1098,6 +1366,8 @@ label { display: grid; gap: 5px; font-size: 13px; font-weight: 600; color: var(-
 .row-actions { display: flex; flex-wrap: wrap; gap: 6px 10px; }
 .criterion-text { white-space: pre-wrap; }
 .header-options { min-width: 0; margin: 0; padding: 10px 14px 12px; border: 1px solid var(--brand-border); border-radius: var(--radius-md); background: var(--brand-soft); }
+.study-plan-card { padding: 12px 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--bg-surface); }
+.study-plan-card-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px dashed var(--border); }
 .header-options legend { padding: 2px 10px; border-radius: var(--radius-sm); background: var(--bg-surface); border: 1px solid var(--brand-border); color: var(--brand); font-weight: 600; font-size: 12.5px; }
 .header-options > label { display: inline-flex; align-items: center; margin-right: 16px; }
 .header-choices { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }

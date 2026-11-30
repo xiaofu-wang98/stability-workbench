@@ -13,6 +13,7 @@ const Trend = defineAsyncComponent(() => import('./Trend.vue'));
 const NewWorksheet = defineAsyncComponent(() => import('./NewWorksheet.vue'));
 const ImportWorkspace = defineAsyncComponent(() => import('./ImportWorkspace.vue'));
 const Specifications = defineAsyncComponent(() => import('./Specifications.vue'));
+const CoaWorkbench = defineAsyncComponent(() => import('./CoaWorkbench.vue'));
 const CatalogTemplatesView = defineAsyncComponent(() => import('./views/CatalogTemplatesView.vue'));
 const ScanWorkspace = defineAsyncComponent(() => import('./ScanWorkspace.vue'));
 const Deliveries = defineAsyncComponent(() => import('./Deliveries.vue'));
@@ -55,6 +56,7 @@ const titles: Record<string, string> = {
   worksheets: '研究工作表',
   import: '导入文件',
   specifications: '质量标准与 COA',
+  coa: '放行 CoA（0M）工作台',
   catalog: '标准词典与模板库',
   scans: '扫描 PDF',
   trends: '趋势与比较',
@@ -66,6 +68,7 @@ const subtitles: Record<string, string> = {
   import: '统一文件导入中心：汇总 Excel、放行 CoA、方案 Word、研究表回传、质量标准与扫描 PDF',
   new: '按方案矩阵、质量标准、复制结构或空白模板快速创建研究表',
   specifications: '标准原件条款核对 → 项目检项字典登记 → 样品放行 COA 录入与 0M 联动',
+  coa: '专用于 0M 放行检验的电子工作表：支持中/英文 Word CoA 自动回填、实时判定、正式发布与中英双语受控导出',
   catalog: '平台 6 大类标准总词典、别名归一化维护与全套最小改动标准模板库',
   scans: '扫描件 PDF 归档、OCR 识别对照与标准条款登记',
   trends: '按检项与方法绘制多批次趋势曲线与标准警戒线',
@@ -133,17 +136,17 @@ async function removeSheet() {
   }
 }
 
-async function confirmation() {
+async function confirmation(fmt: 'xlsx' | 'docx' = 'xlsx') {
   const current = sheet.value;
   if (!current) return;
   operating.value = true;
   error.value = '';
   try {
-    const query = new URLSearchParams({ revision: String(current.revision), selection_id: current.selection_id });
-    const result = await api<{ download_url: string }>('/worksheets/' + encodeURIComponent(current.id) + '/confirmation?' + query, { method: 'POST' });
+    const query = new URLSearchParams({ revision: String(current.revision), selection_id: current.selection_id, format: fmt });
+    const result = await api<{ download_url: string; download_filename?: string }>('/worksheets/' + encodeURIComponent(current.id) + '/confirmation?' + query, { method: 'POST' });
     if (sheet.value === current) {
       download.value = result.download_url;
-      triggerDownload(result.download_url);
+      triggerDownload(result.download_url, result.download_filename);
     }
   } catch (e) {
     error.value = (e as Error).message;
@@ -181,7 +184,8 @@ async function refreshSheet() {
       <RouterLink class="header-ghost-link" :to="{ path: '/new', query: { project: sheet.project, copy: sheet.id } }">复制研究表结构</RouterLink>
       <RouterLink v-if="sheet.copied_from" class="header-ghost-link" :to="'/worksheets/' + sheet.copied_from.sheet_id">查看结构来源 · 计划版本 {{ sheet.copied_from.plan_version }}</RouterLink>
       <a v-if="sheet.protocol_draft_id" class="header-ghost-link" :href="'/api/v1/plan-drafts/' + sheet.protocol_draft_id + '/file'">下载原方案<template v-if="sheet.protocol_table"> · 表 {{ sheet.protocol_table }}</template></a>
-      <NButton type="primary" size="small" :disabled="editingSheet" :loading="operating" @click="confirmation">生成确认表 Excel</NButton>
+      <NButton type="primary" size="small" :disabled="editingSheet" :loading="operating" @click="confirmation('docx')">生成确认表 Word</NButton>
+      <NButton secondary type="primary" size="small" :disabled="editingSheet" :loading="operating" @click="confirmation('xlsx')">生成确认表 Excel</NButton>
       <NButton type="error" secondary size="small" :disabled="editingSheet || operating" @click="removeSheet">删除研究表</NButton>
       <a v-if="download" class="download-pill" :href="download">下载确认表</a>
     </div>
@@ -211,6 +215,7 @@ async function refreshSheet() {
     />
     <ImportWorkspace v-if="page === 'import'" :projects="projects" />
     <Specifications v-if="page === 'specifications'" />
+    <CoaWorkbench v-if="page === 'coa'" :projects="projects" />
     <CatalogTemplatesView v-if="page === 'catalog'" />
     <ScanWorkspace v-if="page === 'scans'" />
     <section v-if="page === 'trends'" class="panel trend-shell-panel">

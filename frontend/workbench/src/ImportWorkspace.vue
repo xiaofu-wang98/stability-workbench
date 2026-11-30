@@ -2,11 +2,14 @@
 import { computed, inject, nextTick, onMounted, ref, watch, type Ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { NAlert, NButton, NCheckbox, NInput, NModal, NSelect, NTag, useMessage } from 'naive-ui';
-import { api, type Project } from './api';
+import { api, triggerDownload, type Project } from './api';
 import { DOMAIN_DEFINITIONS, STABILITY_INTAKE_SCENARIOS, type IntakeScenarioId } from './domains/domainRegistry';
 import { useWorkbenchContextStore } from './stores/workbenchContext';
 import ActionNextStepBanner, { type NextStepAction } from './components/ActionNextStepBanner.vue';
 import AutoCleanAuditDrawer from './components/AutoCleanAuditDrawer.vue';
+import SheetIdentityBar, { type SheetIdentitySummary } from './components/SheetIdentityBar.vue';
+import SheetModificationSummary, { type ModificationItem } from './components/SheetModificationSummary.vue';
+import ImportMatrixView, { type MatrixSubTable } from './components/ImportMatrixView.vue';
 import ImportSourceReview from './ImportSourceReview.vue';
 import CandidateSourceEditor, { type SourceCandidate } from './CandidateSourceEditor.vue';
 import { cellAddress, sourceReviewText } from './sourceReviewText';
@@ -29,6 +32,7 @@ type WorkspacePreview = { preview: Preview; sections: string[]; section: string 
 type Preflight = { section: string; base_revision: number; fingerprint: string; can_commit: boolean; state: string; blocker_reasons: string[];
   unresolved: string[]; review_required: string[];
   counts: Record<string, number>; historical_count: number;
+  pending_decision_count?: number; affected_result_count?: number;
   previous_versions: Record<string, string>; adopted_versions: Record<string, string>; decision_fingerprints: Record<string, string> };
 type Protocol = {
   draft_id: string;
@@ -48,7 +52,7 @@ onMounted(() => {
 });
 const project = ref(String(route.query.project || ctx.activeProject || ''));
 const activeProject = inject<Ref<string>>('workbenchProject');
-const validModes: IntakeScenarioId[] = ['stability_source', 'release_coa', 'protocol', 'workbook_return', 'specification', 'scan_pdf'];
+const validModes: IntakeScenarioId[] = ['stability_source', 'release_coa', 'protocol', 'demand_sheet', 'workbook_return', 'specification', 'scan_pdf'];
 const initialMode = validModes.includes(String(route.query.mode) as IntakeScenarioId)
   ? (String(route.query.mode) as IntakeScenarioId)
   : 'stability_source';
@@ -80,6 +84,47 @@ const activeScenarioMeta = computed(() =>
 );
 const protocol = ref<Protocol>();
 const planDrafts = ref<{ id: string; filename: string }[]>([]);
+
+type DemandStudyItem = { item: string; method: string; criterion: string; matched_spec?: boolean; required_points: string[]; sample_volume?: string; full_test_qty?: string; sample_qty?: string; category_name_zh?: string; matched_spec_filename?: string };
+type DemandStudy = {
+  section: string;
+  study: 'long_term' | 'accelerated' | 'stress';
+  study_label: string;
+  condition: string;
+  orientation: string;
+  sample_type: 'DS' | 'DP' | 'placebo';
+  points: { label: string; unit: string; amount: number }[];
+  items: DemandStudyItem[];
+  point_testing_qty?: Record<string, string>;
+  point_backup_qty?: Record<string, string>;
+  testing_qty: string;
+  backup_qty: string;
+  total_qty: string;
+};
+type DemandParsed = {
+  filename: string;
+  project_hint: string;
+  product_name_hint: string;
+  sample_type: 'DS' | 'DP' | 'placebo';
+  studies: DemandStudy[];
+  warnings: string[];
+};
+const demandParsed = ref<DemandParsed | null>(null);
+const demandSelectedSections = ref<string[]>([]);
+const demandMeta = ref({
+  batch: '',
+  product_name: '',
+  sample_type: 'DP' as 'DS' | 'DP' | 'placebo',
+  material_stage: '制剂',
+  presentation: '',
+  packaging: '',
+  purpose: '常规稳定性考察',
+  protocol_number: '',
+  start_date: new Date().toISOString().slice(0, 10),
+  language: 'bilingual' as 'bilingual' | 'zh' | 'en',
+});
+const demandCreatedSheets = ref<{ id: string; name: string; study: string; condition: string }[]>([]);
+const demandProtocolDownload = ref<{ download_url: string; download_filename: string } | null>(null);
 const defaults = ref<Record<string, string>>(route.query.batch ? { batch: String(route.query.batch) } : {});
 const file = ref<File>();
 const preview = ref<Preview>();
@@ -93,32 +138,72 @@ type WorksheetSync = {
   slot_id: string;
   batch: string;
   condition: string;
+  orientation?: string;
   status: string;
   reason?: string;
   sample_type?: string;
   missing_fields?: string[];
   suggested_material_stage?: string;
+  suggested_process_scale?: string;
+  suggested_batch_phase?: string;
+};
+type SheetMatrixPayload = {
+  section: string;
+  is_committed: boolean;
+  sheet_identity: SheetIdentitySummary;
+  sub_tables: MatrixSubTable[];
+  modifications: ModificationItem[];
+  linked_worksheets: { id: string; name: string; batch: string; orientation?: string }[];
+  batch_memory: Record<string, { material_stage: string; process_scale: string; batch_phase: string }>;
 };
 type CommitReceipt = { result_version_ids: string[]; counts: Record<string, number>; historical_count: number;
   worksheet_sync?: WorksheetSync[] };
 const commitReceipt = ref<CommitReceipt>();
 const worksheetSync = ref<WorksheetSync[]>([]);
+const sheetMatrix = ref<SheetMatrixPayload | null>(null);
+const matrixViewRef = ref<{ locateCandidate: (id: string) => Promise<void> }>();
+const viewMode = ref<'matrix' | 'table'>('matrix');
+const autoReceivedKeys = new Set<string>();
 const syncStageDrafts = ref<Record<string, string>>({});
+const syncScaleDrafts = ref<Record<string, string>>({});
+const syncPhaseDrafts = ref<Record<string, string>>({});
 const SAMPLE_TYPE_DEFAULT_STAGE: Record<string, string> = { DS: '原液', DP: '制剂', placebo: '安慰剂' };
+const scaleTagOptions = ['15L', '50L', '200L', '500L', '2000L', '6000L'].map(v => ({ label: v, value: v }));
+const phaseTagOptions = ['研发/小试', '中试', '毒理批', '临床批(GMP)', '工艺验证(PPQ)', '商业化'].map(v => ({ label: v, value: v }));
 const needsStageSyncItems = computed(() =>
   worksheetSync.value.filter(
     item => item.status === 'needs_input' && (item.missing_fields?.includes('样品材料阶段') || item.reason?.includes('样品材料阶段'))
   )
 );
-watch(worksheetSync, (items) => {
-  const next: Record<string, string> = {};
+watch([worksheetSync, sheetMatrix], ([items, matrix]) => {
+  const nextStage: Record<string, string> = {};
+  const nextScale: Record<string, string> = {};
+  const nextPhase: Record<string, string> = {};
+  const mem = matrix?.batch_memory || {};
   for (const item of items) {
     if (item.status !== 'needs_input') continue;
-    const suggested = item.suggested_material_stage || (item.sample_type ? SAMPLE_TYPE_DEFAULT_STAGE[item.sample_type] : '') || '';
-    next[item.slot_id] = syncStageDrafts.value[item.slot_id] || suggested;
+    const bmem = mem[item.batch] || { material_stage: '', process_scale: '', batch_phase: '' };
+    const suggestedStage = item.suggested_material_stage || bmem.material_stage || (item.sample_type ? SAMPLE_TYPE_DEFAULT_STAGE[item.sample_type] : '') || '';
+    const suggestedScale = item.suggested_process_scale || bmem.process_scale || '';
+    const suggestedPhase = item.suggested_batch_phase || bmem.batch_phase || '';
+    nextStage[item.slot_id] = syncStageDrafts.value[item.slot_id] || suggestedStage;
+    nextScale[item.slot_id] = syncScaleDrafts.value[item.slot_id] || suggestedScale;
+    nextPhase[item.slot_id] = syncPhaseDrafts.value[item.slot_id] || suggestedPhase;
   }
-  syncStageDrafts.value = next;
+  syncStageDrafts.value = nextStage;
+  syncScaleDrafts.value = nextScale;
+  syncPhaseDrafts.value = nextPhase;
 }, { immediate: true });
+
+function updateSyncBatchField(kind: 'scale' | 'phase', batch: string, slotId: string, val: string) {
+  const map = kind === 'scale' ? syncScaleDrafts.value : syncPhaseDrafts.value;
+  map[slotId] = val;
+  for (const item of needsStageSyncItems.value) {
+    if (item.batch === batch && !map[item.slot_id]) {
+      map[item.slot_id] = val;
+    }
+  }
+}
 const suggestions = ref<string[]>([]);
 const error = ref('');
 const status = ref('');
@@ -192,8 +277,31 @@ const candidates = computed(() => preview.value?.candidates.filter(c =>
   !preview.value?.sheet_confirmation_required || c.location.section === section.value) ?? []);
 const candidateDirectory = computed(() => Object.fromEntries(candidates.value.map(c => [c.id, c])));
 const activeCandidate = computed(() => sourceCandidate.value ? candidateDirectory.value[sourceCandidate.value] : undefined);
+const activeCellMeta = computed(() => {
+  const cid = sourceCandidate.value;
+  if (!cid || !sheetMatrix.value) return undefined;
+  for (const st of sheetMatrix.value.sub_tables) {
+    for (const row of st.rows) {
+      for (const cell of Object.values(row.cells)) {
+        if (cell.candidate_id === cid) {
+          return {
+            worksheet_id: cell.worksheet_id || st.linked_worksheet_id || null,
+            worksheet_name: st.linked_worksheet_name || '',
+            version_id: cell.committed_version_id || null,
+            is_invalidated: Boolean(cell.is_invalidated),
+            invalidation_reason: cell.invalidation_reason || '',
+          };
+        }
+      }
+    }
+  }
+  return undefined;
+});
 const scopeIdentities = computed(() => [...new Set(candidates.value.map(c =>
-  ['batch', 'sample_type', 'condition'].map(field => c.interpreted_fields[field]).filter(Boolean).join(' · ')).filter(Boolean))]);
+  ['batch', 'sample_type', 'condition'].map(field => {
+    const v = c.interpreted_fields[field];
+    return v && !v.startsWith('原文未注明@') ? v : '';
+  }).filter(Boolean).join(' · ')).filter(Boolean))]);
 const initial = computed(() => candidates.value.filter(c => c.lifecycle === 'draft' && c.allowed_actions.includes('confirm_initial')));
 const unreceived = computed(() => candidates.value.filter(c => c.lifecycle === 'draft' && !c.received));
 const needsReceipt = computed(() => Boolean(unreceived.value.length || preflight.value?.unresolved.includes('not_received')));
@@ -202,6 +310,14 @@ const unresolvedIssues = computed(() => preflight.value?.unresolved.filter(
   item => item !== 'not_received' && !item.startsWith('not_received:'),
 ) ?? []);
 const blockerCount = computed(() => unresolvedIssues.value.length + (preflight.value?.review_required.length ?? 0));
+const independentTaskCount = computed(() => {
+  const fromPreflight = preflight.value?.pending_decision_count ?? 0;
+  return fromPreflight > 0 ? fromPreflight : blockerCount.value;
+});
+const affectedResultCount = computed(() => preflight.value?.affected_result_count ?? 0);
+const regionTaskCount = computed(() =>
+  unresolvedIssues.value.filter(u => u.startsWith('region:') || u.startsWith('unprojected_region:')).length,
+);
 const nextSection = computed(() => sections.value[sections.value.indexOf(section.value || '') + 1]);
 const nextIncompleteSection = computed(() => {
   for (const s of sections.value) {
@@ -241,15 +357,13 @@ const progressText = computed(() => {
 const workflowSteps = computed(() => {
   const check = preflight.value;
   const committed = check?.state === 'committed';
-  const received = Boolean(check && !needsReceipt.value);
-  const resolved = Boolean(committed || (received && check?.can_commit));
+  const resolved = Boolean(committed || (check && !needsReceipt.value && check?.can_commit));
   const sheetDone = Boolean(!preview.value?.sheet_confirmation_required || section.value);
   return [
     { num: 1, label: '选择工作表', state: sheetDone ? 'done' : 'active' },
-    { num: 2, label: '接收候选', state: committed || received ? 'done' : sheetDone ? 'active' : 'pending' },
-    { num: 3, label: '核对争议', state: resolved ? 'done' : received ? 'active' : 'pending' },
-    { num: 4, label: '写入入库', state: committed ? 'done' : resolved ? 'active' : 'pending' },
-    { num: 5, label: '同步 / 查看结果', state: committed ? 'active' : 'pending' },
+    { num: 2, label: '核对条件与异常', state: resolved ? 'done' : sheetDone ? 'active' : 'pending' },
+    { num: 3, label: '写入入库', state: committed ? 'done' : resolved ? 'active' : 'pending' },
+    { num: 4, label: '生成研究表 / 查看结果', state: committed ? 'active' : 'pending' },
   ];
 });
 const reviewCandidates = computed(() => {
@@ -336,9 +450,121 @@ function onDropFile(event: DragEvent) {
     void uploadSpecificationFile(dropped);
   } else if (intakeMode.value === 'scan_pdf') {
     void uploadScanFile(dropped);
+  } else if (intakeMode.value === 'demand_sheet') {
+    void uploadDemandSheetFile(dropped);
   } else {
     selectFile(dropped);
   }
+}
+function uploadDemandSheetFile(selected?: File) {
+  if (!selected) return;
+  if (!project.value) {
+    error.value = '请先选择目标项目后再上传生产样品需求表。';
+    return;
+  }
+  const form = new FormData();
+  form.set('file', selected);
+  return run(async () => {
+    demandCreatedSheets.value = [];
+    demandProtocolDownload.value = null;
+    const res = await api<DemandParsed>('/projects/' + encodeURIComponent(project.value) + '/demand-sheet/parse', {
+      method: 'POST',
+      body: form,
+    });
+    demandParsed.value = res;
+    demandSelectedSections.value = res.studies.map(s => s.section);
+    demandMeta.value.sample_type = res.sample_type || 'DP';
+    demandMeta.value.material_stage = res.sample_type === 'DS' ? '原液' : res.sample_type === 'placebo' ? '安慰剂' : '制剂';
+    if (res.product_name_hint && !demandMeta.value.product_name) {
+      demandMeta.value.product_name = res.product_name_hint;
+    }
+    status.value = `已解析生产样品需求表「${res.filename}」，识别到 ${res.studies.length} 组稳定性研究矩阵。`;
+    try { message.success(status.value); } catch {}
+  });
+}
+function onDemandInputChange(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const selected = input.files?.[0];
+  input.value = '';
+  if (selected) void uploadDemandSheetFile(selected);
+}
+function selectedDemandStudies(): DemandStudy[] {
+  if (!demandParsed.value) return [];
+  return demandParsed.value.studies.filter(s => demandSelectedSections.value.includes(s.section));
+}
+function createWorksheetsFromDemand() {
+  if (!project.value || !demandParsed.value) return;
+  const chosen = selectedDemandStudies();
+  if (!chosen.length) {
+    error.value = '请至少勾选一组稳定性研究矩阵。';
+    return;
+  }
+  if (!demandMeta.value.batch.trim()) {
+    error.value = '请填写样品批号后再一键生成稳定性研究表。';
+    return;
+  }
+  return run(async () => {
+    const res = await post<{ created: { id: string; name: string; study: string; condition: string }[]; count: number }>(
+      '/projects/' + encodeURIComponent(project.value) + '/demand-sheet/create-worksheets',
+      {
+        filename: demandParsed.value!.filename,
+        ...demandMeta.value,
+        studies: chosen,
+      },
+    );
+    demandCreatedSheets.value = res.created;
+    status.value = `已从样品需求表成功创建 ${res.count} 张稳定性研究表！`;
+    try { message.success(status.value); } catch {}
+  });
+}
+function exportProtocolFromDemand() {
+  if (!project.value || !demandParsed.value) return;
+  const chosen = selectedDemandStudies();
+  if (!chosen.length) {
+    error.value = '请至少勾选一组稳定性研究矩阵。';
+    return;
+  }
+  return run(async () => {
+    const res = await post<{ download_url: string; download_filename: string }>(
+      '/projects/' + encodeURIComponent(project.value) + '/deliveries/protocol',
+      {
+        protocol_number: demandMeta.value.protocol_number,
+        product_name: demandMeta.value.product_name || project.value,
+        batch: demandMeta.value.batch,
+        sample_type: demandMeta.value.sample_type,
+        presentation: demandMeta.value.presentation,
+        packaging: demandMeta.value.packaging,
+        purpose: demandMeta.value.purpose,
+        start_date: demandMeta.value.start_date,
+        language: demandMeta.value.language,
+        studies: chosen.map(st => ({
+          section: st.section,
+          study: st.study,
+          condition: st.condition,
+          orientation: st.orientation,
+          points: st.points.map(p => p.label),
+          items: st.items.map(it => ({
+            category: it.category_name_zh || '',
+            item: it.item,
+            method: it.method,
+            criterion: it.criterion,
+            sample_volume_ml: it.sample_volume || '',
+            full_test_vials: it.full_test_qty || it.sample_qty || '',
+            required_points: it.required_points,
+          })),
+          point_testing_qty: st.point_testing_qty || {},
+          point_backup_qty: st.point_backup_qty || {},
+          testing_qty: st.testing_qty,
+          backup_qty: st.backup_qty,
+          total_qty: st.total_qty,
+        })),
+      },
+    );
+    demandProtocolDownload.value = res;
+    if (res.download_url) triggerDownload(res.download_url, res.download_filename);
+    status.value = `受控稳定性方案 Word 草案已生成：${res.download_filename}`;
+    try { message.success(status.value); } catch {}
+  });
 }
 function uploadSpecificationFile(selected?: File) {
   if (!selected) return;
@@ -472,6 +698,19 @@ async function createProject(event: Event) {
     await list();
   });
 }
+async function loadSheetMatrix(previewId: string, sec: string | null) {
+  if (!previewId) {
+    sheetMatrix.value = null;
+    return;
+  }
+  try {
+    const qs = sec ? '?section=' + encodeURIComponent(sec) : '';
+    sheetMatrix.value = await api<SheetMatrixPayload>('/previews/' + encodeURIComponent(previewId) + '/sheet-matrix' + qs);
+  } catch {
+    sheetMatrix.value = null;
+  }
+}
+
 async function selectSection(value: string | null, loaded?: WorkspacePreview) {
   section.value = value;
   sourceCandidate.value = undefined;
@@ -480,6 +719,7 @@ async function selectSection(value: string | null, loaded?: WorkspacePreview) {
   approval.value = undefined;
   commitReceipt.value = undefined;
   worksheetSync.value = [];
+  sheetMatrix.value = null;
   reviewSources.value = false;
   excludeCandidate.value = undefined;
   reviewLimit.value = 100;
@@ -487,15 +727,48 @@ async function selectSection(value: string | null, loaded?: WorkspacePreview) {
   linkedSheets.value = [];
   if (value) {
     const query = new URLSearchParams({ section: value });
-    const view = loaded ?? await api<WorkspacePreview>(path.value + '/workspace?' + query);
+    let view = loaded ?? await api<WorkspacePreview>(path.value + '/workspace?' + query);
     preview.value = view.preview;
     if (view.section_statuses) sectionStatuses.value = view.section_statuses;
     preflight.value = view.preflight ?? undefined;
     commitReceipt.value = view.commit_receipt ?? undefined;
     worksheetSync.value = commitReceipt.value?.worksheet_sync ?? [];
+
+    // Seamless auto-receive: remove confusing manual "接收候选" step while preserving full GMP audit trail.
+    const autoKey = `${view.preview.preview_id}:${value}`;
+    if (
+      view.preview.sheet_confirmation_required
+      && preflight.value
+      && preflight.value.state !== 'committed'
+      && needsReceipt.value
+      && !autoReceivedKeys.has(autoKey)
+    ) {
+      autoReceivedKeys.add(autoKey);
+      try {
+        const candidateIds = unreceived.value.map(c => c.id);
+        await submit(view.preview.preview_id, '/receive', {
+          base_revision: preflight.value.base_revision,
+          defer_confirmation: true,
+          candidate_ids: candidateIds,
+        });
+        view = await api<WorkspacePreview>(path.value + '/workspace?' + query);
+        preview.value = view.preview;
+        if (view.section_statuses) sectionStatuses.value = view.section_statuses;
+        preflight.value = view.preflight ?? undefined;
+        commitReceipt.value = view.commit_receipt ?? undefined;
+        worksheetSync.value = commitReceipt.value?.worksheet_sync ?? [];
+        try {
+          message.info(candidateIds.length ? `已自动就绪 ${candidateIds.length} 条记录供核对` : '已自动就绪工作表供核对');
+        } catch {}
+      } catch {
+        // Fallback: manual receive button remains available if auto-receive fails.
+      }
+    }
+
     if (candidates.value.some(candidate => candidate.lifecycle === 'submitted')) {
       linkedSheets.value = await api(path.value + '/worksheets?' + query);
     }
+    await loadSheetMatrix(view.preview.preview_id, value);
     await router.replace({
       path: '/import',
       query: {
@@ -522,8 +795,11 @@ async function open(id: string, selected?: string) {
   if (preview.value?.sheet_confirmation_required) {
     sections.value = view.sections;
     await selectSection(view.section, view);
-  } else if (candidates.value.some(candidate => candidate.lifecycle === 'submitted')) {
-    linkedSheets.value = await api(path.value + '/worksheets');
+  } else {
+    if (candidates.value.some(candidate => candidate.lifecycle === 'submitted')) {
+      linkedSheets.value = await api(path.value + '/worksheets');
+    }
+    await loadSheetMatrix(view.preview.preview_id, null);
   }
   await router.replace({
     path: '/import',
@@ -735,6 +1011,45 @@ async function viewCandidateTask(id: string) {
   taskFocus.value = id;
   await showSourceReview();
 }
+async function locateAndOpenCandidate(candidateId: string, openDrawer = true) {
+  viewMode.value = 'matrix';
+  await nextTick();
+  await matrixViewRef.value?.locateCandidate(candidateId);
+  if (openDrawer && candidateDirectory.value[candidateId]) {
+    sourceCandidate.value = candidateId;
+  }
+}
+
+async function startGuidedReview() {
+  const firstAnomaly = reviewCandidates.value[0];
+  if (firstAnomaly) {
+    await locateAndOpenCandidate(firstAnomaly.id, true);
+    return;
+  }
+  await showSourceReview();
+}
+
+async function quickExcludeCandidate(candidate: SourceCandidate) {
+  const source = preview.value;
+  if (!source) return;
+  await run(async () => {
+    await api('/candidates/' + encodeURIComponent(candidate.id) + '/withdraw', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        base_revision: source.base_revision,
+        candidate_revision: candidate.candidate_revision,
+        idempotency_key: crypto.randomUUID(),
+        reason: '核对原件确认为表底说明/检测地点备注，非正式检测结果，不予入库',
+      }),
+    });
+    sourceCandidate.value = undefined;
+    await open(source.preview_id, section.value || undefined);
+    status.value = '已将此表底备注格标为不入库。';
+    try { message.success(status.value); } catch {}
+  });
+}
+
 function refreshReview(reopenCandidate?: string) {
   return run(async () => {
     const query = section.value ? '?section=' + encodeURIComponent(section.value) : '';
@@ -750,9 +1065,13 @@ function refreshReview(reopenCandidate?: string) {
       if (view.section_statuses) sectionStatuses.value = view.section_statuses;
       preflight.value = view.preflight ?? undefined;
       commitReceipt.value = view.commit_receipt ?? undefined;
+      if (candidates.value.some(c => c.lifecycle === 'submitted')) {
+        linkedSheets.value = await api(path.value + '/worksheets' + query);
+      }
+      await loadSheetMatrix(view.preview.preview_id, section.value);
     }
     if (reopenCandidate && candidateDirectory.value[reopenCandidate]) await viewCandidate(reopenCandidate);
-    status.value = '已保存来源决定，已原地更新预检。';
+    status.value = '已保存修改，并已原地更新矩阵与预检。';
   });
 }
 function restoreCandidate(candidate: Candidate) {
@@ -875,17 +1194,28 @@ async function commit() {
     try { message.success(status.value); } catch {}
   });
 }
-function syncWorksheets(materialStages?: Record<string, string>) {
+function syncWorksheets(
+  materialStages?: Record<string, string>,
+  processScales?: Record<string, string>,
+  batchPhases?: Record<string, string>,
+) {
   return run(async () => {
     if (!preview.value) return;
     const source = preview.value.preview_id;
     const currentSection = preflight.value?.section;
     const url = path.value + '/sync-worksheets' + (currentSection ? '?section=' + encodeURIComponent(currentSection) : '');
-    const cleaned = materialStages
-      ? Object.fromEntries(Object.entries(materialStages).map(([k, v]) => [k, v.trim()]).filter(([, v]) => v))
-      : undefined;
-    const result = cleaned && Object.keys(cleaned).length
-      ? await post<{ worksheet_sync: WorksheetSync[] }>(url, { material_stages: cleaned })
+    const cleanMap = (m?: Record<string, string>) =>
+      m ? Object.fromEntries(Object.entries(m).map(([k, v]) => [k, v.trim()]).filter(([, v]) => v)) : {};
+    const cleanedStages = cleanMap(materialStages);
+    const cleanedScales = cleanMap(processScales);
+    const cleanedPhases = cleanMap(batchPhases);
+    const hasBody = Object.keys(cleanedStages).length || Object.keys(cleanedScales).length || Object.keys(cleanedPhases).length;
+    const result = hasBody
+      ? await post<{ worksheet_sync: WorksheetSync[] }>(url, {
+          material_stages: cleanedStages,
+          process_scales: cleanedScales,
+          batch_phases: cleanedPhases,
+        })
       : await api<{ worksheet_sync: WorksheetSync[] }>(url, { method: 'POST' });
     await open(source, currentSection);
     worksheetSync.value = result.worksheet_sync;
@@ -895,11 +1225,17 @@ function syncWorksheets(materialStages?: Record<string, string>) {
 }
 function confirmSyncMaterialStages() {
   const stages: Record<string, string> = {};
+  const scales: Record<string, string> = {};
+  const phases: Record<string, string> = {};
   for (const item of needsStageSyncItems.value) {
     const val = (syncStageDrafts.value[item.slot_id] || '').trim();
     if (val) stages[item.slot_id] = val;
+    const sc = (syncScaleDrafts.value[item.slot_id] || '').trim();
+    if (sc) scales[item.slot_id] = sc;
+    const ph = (syncPhaseDrafts.value[item.slot_id] || '').trim();
+    if (ph) phases[item.slot_id] = ph;
   }
-  return syncWorksheets(stages);
+  return syncWorksheets(stages, scales, phases);
 }
 </script>
 
@@ -1033,7 +1369,128 @@ function confirmSyncMaterialStages() {
         </div>
       </section>
 
-      <!-- Scenario 4: Study Workbook Round-Trip -->
+      <!-- Scenario 4: Production Sample Demand Sheet Excel -->
+      <section v-else-if="intakeMode === 'demand_sheet'" class="panel import-panel upload-panel">
+        <div class="upload-panel-head">
+          <div>
+            <h2>生产样品需求表 Excel（自动提取稳定性考察矩阵）</h2>
+            <p class="upload-sub">自动识别需求表中的长期/加速/影响因素研究 Sheet、检验项目与 √ 时间点，并自动匹配本项目已登记质量标准，一键生成研究表或导出中英双语受控方案 Word。</p>
+          </div>
+          <span class="upload-hint">支持 .xlsx</span>
+        </div>
+
+        <div class="upload-project" style="margin-bottom: 12px; max-width: 360px;">
+          <label>目标项目（用于匹配项目质量标准与落库）
+            <NSelect :value="project || null" filterable clearable placeholder="请选择目标项目..."
+              :options="projects.map(p => ({ value: p.project, label: p.project + (p.name ? ' · ' + p.name : '') }))"
+              @update:value="project = $event || ''" />
+          </label>
+        </div>
+
+        <div
+          class="file-picker"
+          :class="{ 'is-dragging': draggingFile }"
+          @dragover.prevent="draggingFile = true"
+          @dragleave.prevent="draggingFile = false"
+          @drop.prevent="onDropFile"
+        >
+          <div class="file-picker-icon" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="8" y1="13" x2="16" y2="13" /><line x1="8" y1="17" x2="13" y2="17" />
+            </svg>
+          </div>
+          <div class="file-picker-body">
+            <label>选择生产样品需求表（.xlsx）
+              <input type="file" accept=".xlsx" :disabled="busy || !project" @change="onDemandInputChange">
+            </label>
+            <span class="drop-tip">{{ project ? '可直接将样品需求表 Excel 拖入此处自动解析' : '请先在上方选择目标项目' }}</span>
+          </div>
+        </div>
+
+        <div v-if="demandParsed" style="margin-top: 16px; display: flex; flex-direction: column; gap: 14px;">
+          <NAlert v-if="demandParsed.warnings?.length" type="warning">
+            {{ demandParsed.warnings.join('；') }}
+          </NAlert>
+
+          <div class="identity-fields" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; padding: 12px; background: var(--bg-subtle); border-radius: 8px; border: 1px solid var(--border);">
+            <label>批号（建表必填）<NInput v-model:value="demandMeta.batch" size="small" placeholder="如 E202601001" /></label>
+            <label>品名<NInput v-model:value="demandMeta.product_name" size="small" placeholder="如 IP304 注射液" /></label>
+            <label>材料类别
+              <NSelect v-model:value="demandMeta.sample_type" size="small" :options="[{ label: '原液 (DS)', value: 'DS' }, { label: '制剂 (DP)', value: 'DP' }, { label: '安慰剂 (placebo)', value: 'placebo' }]" />
+            </label>
+            <label>规格<NInput v-model:value="demandMeta.presentation" size="small" placeholder="如 100mg/支" /></label>
+            <label>内包装<NInput v-model:value="demandMeta.packaging" size="small" placeholder="如 西林瓶 / 预充针" /></label>
+            <label>用途<NInput v-model:value="demandMeta.purpose" size="small" placeholder="如 常规稳定性考察" /></label>
+            <label>方案编号（可选）<NInput v-model:value="demandMeta.protocol_number" size="small" placeholder="如 STB(C)-QC-..." /></label>
+            <label>计划开始日期<NInput v-model:value="demandMeta.start_date" size="small" placeholder="YYYY-MM-DD" /></label>
+            <label>方案导出语言
+              <NSelect v-model:value="demandMeta.language" size="small" :options="[{ label: '中英双语（推荐）', value: 'bilingual' }, { label: '仅中文', value: 'zh' }, { label: '仅英文', value: 'en' }]" />
+            </label>
+          </div>
+
+          <div v-for="st in demandParsed.studies" :key="st.section" style="border: 1px solid var(--border); border-radius: 8px; padding: 12px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;">
+              <label style="display: flex; align-items: center; gap: 8px; font-weight: 600;">
+                <input type="checkbox" :value="st.section" v-model="demandSelectedSections" />
+                {{ st.section }}
+                <NTag size="small" type="info">{{ st.study_label }}</NTag>
+                <NTag v-if="st.condition" size="small">{{ st.condition }}</NTag>
+                <NTag v-if="st.orientation" size="small">{{ st.orientation }}</NTag>
+              </label>
+              <span style="font-size: 12.5px; color: var(--text-secondary);">
+                {{ st.items.length }} 项检项 · {{ st.points.length }} 个考察点
+                <template v-if="st.total_qty"> · 样品总量 {{ st.total_qty }}</template>
+              </span>
+            </div>
+            <div class="matrix" style="max-height: 260px; overflow: auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>检验项目</th>
+                    <th>匹配质量标准</th>
+                    <th v-for="pt in st.points" :key="pt.label">{{ pt.label }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="it in st.items" :key="it.item">
+                    <td><strong>{{ it.item }}</strong><span v-if="it.method" style="color: var(--text-secondary); font-size: 12px;"> ({{ it.method }})</span></td>
+                    <td>
+                      <NTag v-if="it.matched_spec" size="tiny" type="success" style="margin-right: 4px;">已匹配</NTag>
+                      <span style="font-size: 12px;">{{ it.criterion || '—' }}</span>
+                    </td>
+                    <td v-for="pt in st.points" :key="pt.label" style="text-align: center;">
+                      {{ it.required_points.includes(pt.label) ? '√' : '—' }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+            <NButton type="primary" :loading="busy" :disabled="busy || !demandSelectedSections.length" @click="createWorksheetsFromDemand">
+              一键生成稳定性研究表（已选 {{ demandSelectedSections.length }} 组）
+            </NButton>
+            <NButton type="info" secondary :loading="busy" :disabled="busy || !demandSelectedSections.length" @click="exportProtocolFromDemand">
+              导出受控稳定性方案 Word 草案（{{ demandMeta.language === 'bilingual' ? '中英双语' : demandMeta.language === 'en' ? '英文' : '中文' }}）
+            </NButton>
+            <a v-if="demandProtocolDownload" class="download-pill" :href="demandProtocolDownload.download_url">
+              重新下载方案 {{ demandProtocolDownload.download_filename }}
+            </a>
+          </div>
+
+          <NAlert v-if="demandCreatedSheets.length" type="success" title="稳定性研究表已批量生成">
+            <ul style="margin: 4px 0 0; padding-left: 18px;">
+              <li v-for="ws in demandCreatedSheets" :key="ws.id">
+                <RouterLink :to="'/worksheets/' + encodeURIComponent(ws.id)"><strong>打开研究表：{{ ws.name }}</strong></RouterLink>
+                （{{ ws.condition }}）
+              </li>
+            </ul>
+          </NAlert>
+        </div>
+      </section>
+
+      <!-- Scenario 5: Study Workbook Round-Trip -->
       <section v-else-if="intakeMode === 'workbook_return'" class="panel import-panel upload-panel">
         <div class="upload-panel-head">
           <div>
@@ -1280,32 +1737,68 @@ function confirmSyncMaterialStages() {
         </div>
       </div>
 
-      <details v-if="scopeIdentities.length" class="scope-identities-box">
-        <summary>本表批次、材料与条件 · {{ scopeIdentities.length }} 组</summary>
-        <ul><li v-for="identity in scopeIdentities" :key="identity">{{ identity }}</li></ul>
-      </details>
+      <!-- Sheet-Level Study Condition & Orientation Bar -->
+      <SheetIdentityBar
+        v-if="sheetMatrix && section"
+        :preview-id="preview.preview_id"
+        :section="section"
+        :base-revision="preview.base_revision"
+        :is-committed="sheetMatrix.is_committed"
+        :identity="sheetMatrix.sheet_identity"
+        :has-linked-worksheets="linkedSheets.length > 0"
+        :disabled="busy"
+        @updated="refreshReview()"
+      />
+
+      <!-- Per-Sheet Modification & Audit Summary -->
+      <SheetModificationSummary
+        v-if="sheetMatrix?.modifications?.length"
+        :modifications="sheetMatrix.modifications"
+        @locate="cid => locateAndOpenCandidate(cid, true)"
+      />
 
       <NAlert v-if="!candidates.length" type="warning">当前范围没有识别到结果。请先核对工作表的来源区域和用途。</NAlert>
 
-      <NAlert v-if="preflight && !preflight.can_commit && preflight.state !== 'committed'" type="warning">
-        <span v-if="preflight.blocker_reasons.length">{{ preflight.blocker_reasons.join('；') }}</span>
-        <p v-if="unreceived.length">有 {{ unreceived.length }} 条候选尚未接收。</p>
-        <p v-if="blockerCount">还有 {{ blockerCount }} 个争议或复核引用。请在下方按类型查看独立任务。</p>
-        <span v-if="preflight.review_required.length">{{ preflight.review_required.length }} 条结果的处理决定待复核。</span>
-        <span v-if="!unreceived.length && !preflight.blocker_reasons.length && !unresolvedIssues.length && !preflight.review_required.length">此工作表还未通过写入预检。</span>
-        <NButton text type="primary" :disabled="busy" @click="showSourceReview">查看本表来源核对建议</NButton>
-      </NAlert>
+      <!-- Plain-Language Mandatory Anomaly Action Banner -->
+      <div v-if="preflight && !preflight.can_commit && preflight.state !== 'committed'" class="anomaly-action-banner">
+        <div class="anomaly-banner-main">
+          <div class="anomaly-banner-title">
+            <span class="anomaly-dot">!</span>
+            <strong v-if="independentTaskCount">
+              本表有 {{ independentTaskCount }} 项待核对问题
+              <template v-if="affectedResultCount || regionTaskCount">
+                （<template v-if="affectedResultCount">涉及 {{ affectedResultCount }} 条结果</template><template v-if="affectedResultCount && regionTaskCount">、</template><template v-if="regionTaskCount">{{ regionTaskCount }} 处表外区域</template>）
+              </template>
+              ，须核对清零后才能写入入库
+            </strong>
+            <strong v-else-if="unreceived.length">本表尚有 {{ unreceived.length }} 条记录待就绪</strong>
+            <strong v-else>本工作表尚未满足入库条件，请先核对</strong>
+          </div>
+          <p class="anomaly-banner-desc">
+            <span v-if="preflight.blocker_reasons.length">{{ preflight.blocker_reasons.join('；') }}。</span>
+            可优先展开下方异常任务清单，使用低风险一键批量确认与表头单选胶囊快速清零；含 OOS／变更／冲突的高风险项已置顶标红，未清零前入库按钮保持锁定。
+          </p>
+        </div>
+        <div class="anomaly-banner-ctas">
+          <NButton v-if="independentTaskCount" type="warning" :disabled="busy" @click="startGuidedReview">
+            开始逐个处理（1 / {{ independentTaskCount }}）
+          </NButton>
+          <NButton secondary type="warning" :disabled="busy" @click="showSourceReview">
+            {{ reviewSources ? '已展开异常任务清单' : '展开异常任务清单（含低风险批量）' }}
+          </NButton>
+        </div>
+      </div>
 
       <!-- Prominent committed receipt card -->
       <NAlert v-if="preflight?.state === 'committed'" type="success" class="committed-card">
         <template #header>
           <div class="committed-title">工作表写入完成 · {{ section }}</div>
         </template>
-        <p>{{ sourceOnly ? '此工作表已作为辅助来源归档。' : '此工作表已写入。' }}</p>
+        <p>{{ sourceOnly ? '此工作表已作为辅助来源归档。' : '此工作表已写入正式库（数值只读留痕；上方仍可随时补齐正倒置、规格、工艺规模、批次阶段等元数据）。' }}</p>
         <p v-if="commitReceipt" class="commit-receipt">
           新建结果版本 {{ commitReceipt.result_version_ids.length }} 条 · 沿用已有结果
           {{ commitReceipt.historical_count + (commitReceipt.counts.repeat_source ?? 0) + (commitReceipt.counts.keep_old ?? 0) }} 条 ·
-          待处理研究 {{ worksheetSync.filter(item => item.status === 'needs_input').length }} 项 · 已关联研究表 {{ linkedSheets.length }} 张
+          待生成研究表 {{ worksheetSync.filter(item => item.status === 'needs_input').length }} 项 · 已关联研究表 {{ linkedSheets.length }} 张
         </p>
         <div class="committed-next-actions">
           <NButton v-if="nextIncompleteSection" type="primary" :disabled="busy" @click="checkDirtyAndConfirm(() => run(() => selectSection(nextIncompleteSection)))">
@@ -1323,28 +1816,57 @@ function confirmSyncMaterialStages() {
       <div v-if="worksheetSync.some(item => item.status === 'needs_input')" class="needs-input-box">
         <div v-if="needsStageSyncItems.length" class="batch-stage-sync-card">
           <div class="batch-stage-head">
-            <strong>批量确认样品材料阶段（已按 DS→原液 / DP→制剂 / placebo→安慰剂 预填，确认后一键生成研究表）</strong>
+            <div>
+              <strong>批量确认样品材料阶段、工艺规模与批次阶段（同批号自动记忆，确认后一键生成研究表）</strong>
+              <div class="sync-sub-hint">已按 DS→原液 / DP→制剂 / placebo→安慰剂 及项目内已有批号档案自动预填，工艺规模与批次阶段选填后跨工作表自动带出。</div>
+            </div>
             <NButton type="primary" size="small" :loading="busy" :disabled="busy" @click="confirmSyncMaterialStages">
-              确认以上材料阶段并批量同步研究表
+              确认以上信息并一键生成研究表
             </NButton>
           </div>
           <ul class="needs-input-list">
-            <li v-for="item in worksheetSync.filter(entry => entry.status === 'needs_input')" :key="item.slot_id">
-              <span>{{ item.batch }} · {{ item.condition }} · {{ item.reason }}</span>
-              <input
-                v-if="item.missing_fields?.includes('样品材料阶段') || item.reason?.includes('样品材料阶段')"
-                v-model="syncStageDrafts[item.slot_id]"
-                type="text"
-                placeholder="如：原液 / 制剂 / 安慰剂"
-                class="stage-sync-input"
-              />
+            <li v-for="item in worksheetSync.filter(entry => entry.status === 'needs_input')" :key="item.slot_id" class="sync-row-item">
+              <div class="sync-row-label">
+                <strong>{{ item.batch }}</strong>
+                <span>{{ [item.condition, item.orientation].filter(Boolean).join(' · ') }}</span>
+              </div>
+              <div v-if="item.missing_fields?.includes('样品材料阶段') || item.reason?.includes('样品材料阶段')" class="sync-row-inputs">
+                <input
+                  v-model="syncStageDrafts[item.slot_id]"
+                  type="text"
+                  placeholder="材料：原液 / 制剂 / 安慰剂"
+                  class="stage-sync-input"
+                />
+                <NSelect
+                  :value="syncScaleDrafts[item.slot_id] || null"
+                  :options="scaleTagOptions"
+                  size="small"
+                  filterable
+                  tag
+                  clearable
+                  placeholder="工艺规模（15L/200L/2000L）"
+                  style="width: 175px;"
+                  @update:value="(val: string | null) => updateSyncBatchField('scale', item.batch, item.slot_id, val || '')"
+                />
+                <NSelect
+                  :value="syncPhaseDrafts[item.slot_id] || null"
+                  :options="phaseTagOptions"
+                  size="small"
+                  filterable
+                  tag
+                  clearable
+                  placeholder="批次阶段（毒理批/临床批/GMP）"
+                  style="width: 195px;"
+                  @update:value="(val: string | null) => updateSyncBatchField('phase', item.batch, item.slot_id, val || '')"
+                />
+              </div>
               <RouterLink :to="{ path: '/new', query: { project: preview.project || project, batch: item.batch, slot: item.slot_id } }">逐项补齐并建表</RouterLink>
             </li>
           </ul>
         </div>
         <ul v-else class="needs-input-list">
           <li v-for="item in worksheetSync.filter(entry => entry.status === 'needs_input')" :key="item.slot_id">
-            {{ item.batch }} · {{ item.condition }} · {{ item.reason }}
+            {{ item.batch }} · {{ [item.condition, item.orientation].filter(Boolean).join(' · ') }} · {{ item.reason }}
             <RouterLink :to="{ path: '/new', query: { project: preview.project || project, batch: item.batch, slot: item.slot_id } }">补齐并建表</RouterLink>
           </li>
         </ul>
@@ -1357,9 +1879,21 @@ function confirmSyncMaterialStages() {
       <div class="entry-actions import-review-actions">
         <div class="primary-actions-group">
           <NButton v-if="preflight && needsReceipt" type="warning" :disabled="busy" @click="receiveSheet">
-            {{ unreceived.length ? '接收 ' + unreceived.length + ' 条候选供核对' : '接收原件供区域核对' }}</NButton>
+            {{ unreceived.length ? '就绪 ' + unreceived.length + ' 条记录供核对' : '就绪原件供区域核对' }}</NButton>
           <NButton type="primary" :loading="busy" :disabled="preview.sheet_confirmation_required ? !preflight?.can_commit || preflight.state === 'committed' : !initial.length"
-            @click="commit">{{ sourceOnly ? '确认只归档辅助来源' : preview.sheet_confirmation_required ? '核对无误，写入本工作表' : '核对无误，写入 ' + initial.length + ' 条首次结果' }}</NButton>
+            @click="commit">
+            {{
+              sourceOnly
+                ? '确认只归档辅助来源'
+                : preview.sheet_confirmation_required
+                  ? (preflight?.state === 'committed'
+                      ? '本工作表已写入入库'
+                      : !preflight?.can_commit && independentTaskCount
+                        ? `还有 ${independentTaskCount} 项待核对问题，暂不可入库`
+                        : '核对无误，写入本工作表')
+                  : '核对无误，写入 ' + initial.length + ' 条首次结果'
+            }}
+          </NButton>
           <NButton v-if="preflight?.state !== 'committed' && nextSection" secondary :disabled="busy" @click="checkDirtyAndConfirm(() => run(() => selectSection(nextSection)))">继续处理下一个工作表</NButton>
         </div>
         <div class="secondary-links-group">
@@ -1391,7 +1925,7 @@ function confirmSyncMaterialStages() {
         :refreshing="busy"
         :candidates="candidateDirectory"
         :focus="taskFocus"
-        @edit="viewCandidate"
+        @edit="id => locateAndOpenCandidate(id, true)"
         @receive="receiveSheet"
         @history="reviewHistory"
         @cancel="returnToSource"
@@ -1406,11 +1940,18 @@ function confirmSyncMaterialStages() {
       :candidate="activeCandidate"
       :revision="preview.base_revision"
       :source="preview.preview_id"
+      :project="preview.project"
       :candidates-list="candidates"
+      :linked-worksheet-id="activeCellMeta?.worksheet_id"
+      :linked-worksheet-name="activeCellMeta?.worksheet_name"
+      :committed-version-id="activeCellMeta?.version_id"
+      :is-invalidated="activeCellMeta?.is_invalidated"
+      :invalidation-reason="activeCellMeta?.invalidation_reason"
       @saved="refreshReview(sourceCandidate)"
       @close="checkDirtyAndConfirm(() => { sourceCandidate = undefined; })"
-      @navigate="id => viewCandidate(id)"
+      @navigate="id => locateAndOpenCandidate(id, true)"
       @review="viewCandidateTask"
+      @exclude="quickExcludeCandidate"
     />
 
     <section v-if="approval" id="import-history-review" class="panel import-panel">
@@ -1438,7 +1979,38 @@ function confirmSyncMaterialStages() {
       </form>
     </section>
 
-    <section class="panel matrix">
+    <!-- Primary Data View Switcher: Original Excel Sub-table Matrix (default) vs Flat List -->
+    <div v-if="sheetMatrix?.sub_tables?.length" class="view-mode-bar">
+      <div class="view-mode-left">
+        <strong>数据核对视图</strong>
+        <span class="view-mode-hint">默认按原版 Excel 分块矩阵排布，点击任意单元格即可在右侧抽屉核对或修改。</span>
+      </div>
+      <div class="view-mode-btns">
+        <NButton size="tiny" :type="viewMode === 'matrix' ? 'primary' : 'default'" :secondary="viewMode !== 'matrix'" @click="viewMode = 'matrix'">
+          原版分块矩阵视图（推荐）
+        </NButton>
+        <NButton size="tiny" :type="viewMode === 'table' ? 'primary' : 'default'" :secondary="viewMode !== 'table'" @click="viewMode = 'table'">
+          平铺明细表（{{ candidates.length }} 条）
+        </NButton>
+      </div>
+    </div>
+
+    <ImportMatrixView
+      v-if="sheetMatrix?.sub_tables?.length && viewMode === 'matrix'"
+      ref="matrixViewRef"
+      :preview-id="preview.preview_id"
+      :section="section || ''"
+      :project="preview.project"
+      :base-revision="preview.base_revision"
+      :is-committed="sheetMatrix.is_committed"
+      :sub-tables="sheetMatrix.sub_tables"
+      :active-candidate-id="sourceCandidate"
+      :disabled="busy"
+      @select-cell="id => viewCandidate(id)"
+      @updated="refreshReview()"
+    />
+
+    <section v-if="!sheetMatrix?.sub_tables?.length || viewMode === 'table'" class="panel matrix">
       <div class="matrix-filter-bar">
         <label v-if="preflight">
           <input v-model="onlyReview" type="checkbox" @change="reviewLimit = 100">
@@ -1976,4 +2548,103 @@ function confirmSyncMaterialStages() {
 .anomaly-row td { background: #fffdf5; }
 .row-status-text { margin-bottom: 6px; font-size: 12.5px; color: var(--text-secondary); }
 .row-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+.anomaly-action-banner {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+  padding: 14px 16px;
+  background: #fff8eb;
+  border: 1.5px solid #f59e0b;
+  border-radius: 10px;
+}
+.anomaly-banner-main {
+  flex: 1;
+  min-width: 260px;
+}
+.anomaly-banner-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14.5px;
+  color: #92400e;
+  margin-bottom: 4px;
+}
+.anomaly-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: #d97706;
+  color: #ffffff;
+  font-weight: 800;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.anomaly-banner-desc {
+  margin: 0;
+  font-size: 12.5px;
+  color: #78350f;
+  line-height: 1.55;
+}
+.anomaly-banner-ctas {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sync-sub-hint {
+  font-size: 12px;
+  color: #475569;
+  font-weight: 400;
+  margin-top: 2px;
+}
+.sync-row-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin: 6px 0;
+}
+.sync-row-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 210px;
+}
+.sync-row-inputs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.view-mode-bar {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 8px;
+  padding: 6px 2px;
+}
+.view-mode-left {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.view-mode-hint {
+  font-size: 12.5px;
+  color: #64748b;
+}
+.view-mode-btns {
+  display: flex;
+  gap: 6px;
+}
 </style>

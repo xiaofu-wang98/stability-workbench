@@ -207,20 +207,26 @@ def preview_batch(flow, conn, upload_id, scope, actor):
             )
         elif not task.members or any("issue_id" not in m for m in task.members):
             reason = "请在原表补充身份/范围或办理历史处置，此任务不能使用来源批量决定"
-        elif operation in {"keep_active", "exclude"}:
-            if not task.proposal.get("eligible") or task.proposal.get("operation") != operation:
-                reason = task.proposal.get("reason", "该来源不满足此修改方式的前提")
+        elif operation == "keep_active":
+            if not task.proposal.get("eligible") or task.proposal.get("operation") != "keep_active":
+                reason = task.proposal.get("reason", "该来源不满足保留未划线正文的前提")
             elif task.exception:
                 reason = task.exception
             fields = (
-                (
-                    {k: v["after"] for k, v in task.proposal["fields"].items()}
-                    if task.proposal.get("fields")
-                    else {task.fields[0]: task.proposal.get("after", "")}
-                )
-                if operation == "keep_active"
-                else {}
+                {k: v["after"] for k, v in task.proposal["fields"].items()}
+                if task.proposal.get("fields")
+                else {task.fields[0]: task.proposal.get("after", "")}
             )
+        elif operation == "exclude":
+            if "exclude" not in task.actions:
+                reason = "当前任务不支持不采用操作，请核对后选择其他处理方式"
+            elif task.code == "source_revision" and (
+                not task.proposal.get("eligible") or task.proposal.get("operation") != "exclude"
+            ):
+                reason = "该格含有效未划线正文，不能直接整条排除；如需修改请人工指定"
+            elif task.exception and task.code == "source_revision":
+                reason = task.exception
+            fields = {}
         elif operation == "manual":
             if not fields or set(fields) - set(task.fields):
                 raise WorkflowError("issue_scope", "只允许填写当前争议字段。")

@@ -94,9 +94,30 @@ def create_snapshot(flow,conn,request):
             version['source_json'] = json.dumps(sources, ensure_ascii=False, sort_keys=True)
         return version
 
+    item_labels: dict[str, str] = {}
+    for plan_row in conn.execute(
+        """SELECT p.plan_json FROM business_worksheet_plans p
+           JOIN business_worksheets w ON w.id = p.sheet_id AND w.plan_version = p.version
+           WHERE w.project = ? AND w.deleted_at IS NULL""",
+        (request.project,),
+    ):
+        try:
+            plan_data = json.loads(plan_row["plan_json"])
+            for r in plan_data.get("rows", []):
+                iid = str(r.get("item_id") or "").strip()
+                lbl = str(r.get("label") or "").strip()
+                if iid and lbl and iid not in item_labels:
+                    item_labels[iid] = lbl
+        except Exception:
+            continue
+    for item_def in linked_config(
+        conn,
+        ProjectConfig.model_validate_json(project_row(conn, request.project)['config_json']),
+    ).items:
+        item_labels[item_def.id] = item_def.label
+
     snapshot = {'project':request.project,'revision':request.base_revision,'orientation':request.orientation,
-                'item_labels':{i.id:i.label for i in linked_config(conn,ProjectConfig.model_validate_json(
-                    project_row(conn,request.project)['config_json'])).items},
+                'item_labels':item_labels,
                 'filters':request.filters.model_dump(),'selected_slot_ids':list(request.slot_ids),
                 'entries':[{'display':snapshot_version(a),'adopted':snapshot_version(b) if b else None} for a,b in pairs],
                 'drafts':drafts,'pending_source_regions':pending_regions}

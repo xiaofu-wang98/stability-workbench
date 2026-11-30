@@ -5,6 +5,7 @@ export type IntakeScenarioId =
   | 'stability_source'
   | 'release_coa'
   | 'protocol'
+  | 'demand_sheet'
   | 'workbook_return'
   | 'specification'
   | 'scan_pdf';
@@ -106,11 +107,11 @@ export const STABILITY_INTAKE_SCENARIOS: IntakeScenarioDefinition[] = [
   },
   {
     id: 'release_coa',
-    title: '放行结果 / CoA Excel',
-    subtitle: '导入批次放行检测数据表，作为 0M 放行引用来源归档',
-    formats: '.xlsx',
+    title: '放行结果 / CoA',
+    subtitle: '导入批次放行检测报告（支持受控 Word CoA 与 Excel 数据表），作为 0M 放行引用来源归档',
+    formats: '.xlsx / .docx',
     badge: '放行数据',
-    nextStepHint: '入库后可用于研究表 0M 引用与对比',
+    nextStepHint: '入库后可用于研究表 0M 引用与正式 CoA 交付',
     domain: 'stability',
   },
   {
@@ -120,6 +121,15 @@ export const STABILITY_INTAKE_SCENARIOS: IntakeScenarioDefinition[] = [
     formats: '.docx',
     badge: '建表起点',
     nextStepHint: '识别矩阵后直接按表新建研究表',
+    domain: 'stability',
+  },
+  {
+    id: 'demand_sheet',
+    title: '生产样品需求表 Excel',
+    subtitle: '读取工艺需求表中的稳定性研究矩阵，自动匹配项目质量标准并一键建表或生成方案 Word',
+    formats: '.xlsx',
+    badge: '需求转方案',
+    nextStepHint: '一键批量新建研究表或导出中英双语方案 Word',
     domain: 'stability',
   },
   {

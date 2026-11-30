@@ -767,6 +767,7 @@ def _build_confirmation_xlsx() -> bytes:
                 "criteria_text": item["criterion"].splitlines()[0],
                 "category_code": cat_code,
                 "category_name_zh": item["category"],
+                "subitem": item["subitem"],
                 "subcategory_name_zh": item["subitem"],
                 "category_order": cat_order,
                 "display_order": idx,

@@ -160,11 +160,11 @@ def test_coa_excel_rejects_edited_identity_columns():
     content = render_coa_excel(spec, preview, sample, 0, {})
     wb = openpyxl.load_workbook(BytesIO(content))
     ws = wb['质量标准与放行(COA)']
-    ws.cell(2, 7, '98%')
+    ws.cell(7, 7, '98%')
     def data():
         output = BytesIO(); wb.save(output); return output.getvalue()
     assert read_coa_excel(spec, preview, sample, 0, data())[0] == {'1:2': '98%'}
-    ws.cell(2, 3, 'Different item')
+    ws.cell(7, 3, 'Different item')
     with pytest.raises(WorkflowError, match='顺序已变化'):
         read_coa_excel(spec, preview, sample, 0, data())
     wb.close()

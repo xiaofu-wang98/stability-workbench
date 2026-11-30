@@ -1,6 +1,7 @@
 """Project the existing authoritative blockers onto physical, actionable source tasks."""
 
 import json
+import re
 from collections import defaultdict
 
 from .models import Location, digest
@@ -781,6 +782,117 @@ def _task_revisions(task, candidates):
     return revisions
 
 
+_COMMENT_HIGH_RISK_PATTERNS = (
+    (re.compile(r"(?<![A-Za-z])(?:OOS|OOE)(?![A-Za-z])", re.I), "含 OOS/OOE 编号"),
+    (re.compile(r"无效|作废|未通过|系统适用性|偏差|调查", re.I), "含异常/无效说明"),
+    (re.compile(r"变更|CC\s*\(|AR-|换法|变更为|新增", re.I), "含变更/方法调整"),
+    (re.compile(r"样品量不够|复测|(?<![A-Za-z])N/A(?![A-Za-z])", re.I), "含复测/N/A 变更"),
+)
+
+_REGION_OOS_PATTERN = re.compile(r"(?<![A-Za-z])(?:OOS|OOE)(?![A-Za-z])|无效|作废|偏差|未通过|系统适用性|复测|调查", re.I)
+
+_SINGLE_REVISION_PATTERN = re.compile(
+    r"(?:由|将)?\s*([＜<>≤≥]?\s*\d+(?:\.\d+)?(?:\s*[%％a-zA-Z/]+)?)\s*(?:修改|改)[为成完]\s*([＜<>≤≥]?\s*\d+(?:\.\d+)?(?:\s*[%％a-zA-Z/]+)?)"
+)
+
+
+def _normalize_compare_val(val: str) -> str:
+    s = (val or "").strip()
+    s = s.replace("＜", "<").replace("＞", ">").replace("≤", "<=").replace("≥", ">=").replace("％", "%")
+    s = re.sub(r"\s+", "", s)
+    s = s.rstrip("。.,;；")
+    return s
+
+
+def _tokens_equivalent(a: str, b: str) -> bool:
+    na, nb = _normalize_compare_val(a), _normalize_compare_val(b)
+    if not na or not nb:
+        return False
+    if na.casefold() == nb.casefold():
+        return True
+    # Compare optional comparator + numeric value (e.g. "1.0" == "1", "<0.03" == "<0.030")
+    ma = re.fullmatch(r"(<=|>=|<|>)?(\d+(?:\.\d+)?)(.*)", na)
+    mb = re.fullmatch(r"(<=|>=|<|>)?(\d+(?:\.\d+)?)(.*)", nb)
+    if ma and mb and (ma.group(1) or "") == (mb.group(1) or ""):
+        ua, ub = ma.group(3).casefold(), mb.group(3).casefold()
+        if (ua == ub or not ua or not ub) and abs(float(ma.group(2)) - float(mb.group(2))) < 1e-9:
+            return True
+    return False
+
+
+def _classify_comment_risk(comment_text: str, cell_text: str) -> tuple[bool, str]:
+    """Classify a source_comment as (is_routine_consistent_low_risk, risk_tag).
+
+    Only single-step routine revisions ("由 A 改为 B") whose target value strictly matches
+    the cell's active text AND carry zero OOS/change/deviation markers qualify for low-risk
+    batch confirmation.
+    """
+    text = (comment_text or "").strip()
+    if not text:
+        return False, ""
+    for pat, tag in _COMMENT_HIGH_RISK_PATTERNS:
+        if pat.search(text):
+            return False, tag
+    rev_hits = re.findall(r"(?:修改|改)[为成完]", text)
+    if len(rev_hits) >= 2:
+        return False, "多次往返修改"
+    m = _SINGLE_REVISION_PATTERN.search(text)
+    if m and (cell_text or "").strip():
+        target = m.group(2)
+        if _tokens_equivalent(target, cell_text):
+            return True, ""
+        return False, "批注目标值与正文不一致"
+    return False, "需人工核对批注"
+
+
+def _extract_ambiguity_options(text: str) -> list[str]:
+    """Extract distinct candidate options from a multiline/bilingual ambiguous header cell."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    lines = [" ".join(ln.split()).strip() for ln in raw.splitlines() if ln.strip()]
+    unique = list(dict.fromkeys(lines))
+    if 2 <= len(unique) <= 4:
+        return unique
+    return []
+
+
+def _describe_region_task(task, cells_snapshot: dict, chart_counter: list[int]) -> tuple[str, str, bool, str]:
+    """Return (title, detail_text, is_high_risk, risk_tag) for a region review task."""
+    coords = [str(c) for m in task.members for c in (m.get("coordinates") or ())]
+    if coords and all(re.match(r"^(?:chart|image|drawing|object):", c, re.I) for c in coords):
+        chart_counter[0] += 1
+        row_m = re.search(r"@row(\d+)", coords[0])
+        row_hint = f"（第 {row_m.group(1)} 行）" if row_m else ""
+        title = f"内嵌图表对象 #{chart_counter[0]}{row_hint}"
+        detail = "原表内嵌图表/图形对象（非数据单元格，通常为趋势图），确认后可一键归为辅助对象不入库。"
+        return title, detail, False, ""
+
+    if coords:
+        range_lbl = f"{coords[0]}–{coords[-1]}" if len(coords) > 1 else coords[0]
+        snippets = []
+        for coord in coords:
+            txt, cmt = cells_snapshot.get(coord, ("", ""))
+            piece = " ".join((txt or cmt or "").split())
+            if piece:
+                snippets.append(piece)
+        joined = " / ".join(dict.fromkeys(snippets))
+        short_preview = (joined[:26] + "…") if len(joined) > 26 else joined
+        if joined and _REGION_OOS_PATTERN.search(joined):
+            title = f"表外关键说明 · {range_lbl}（{short_preview}）"
+            detail = f"表外区域 {range_lbl} 含关键异常/OOS说明：「{joined[:180]}」。请核对对应检测结果后再决定归类。"
+            return title, detail, True, "含 OOS/无效说明"
+        title = f"表外区域 · {range_lbl}（{short_preview or '空白/辅助区'}）"
+        detail = (
+            f"表外非结果区域 {range_lbl}（内容摘要：{joined[:120]}），确认不含漏采检测结果后可一键归为辅助用途不入库。"
+            if joined
+            else f"表外区域 {range_lbl} 无检测结果正文，确认后可一键归为辅助用途不入库。"
+        )
+        return title, detail, False, ""
+
+    return "来源区域待核对 · 来源格", task.detail, False, ""
+
+
 def build_task_cards(conn, upload, preview, flight, sheets, tasks, *, index=None):
     from openpyxl.utils import get_column_letter
     from pathlib import Path
@@ -795,6 +907,7 @@ def build_task_cards(conn, upload, preview, flight, sheets, tasks, *, index=None
 
     task_cards = []
     seen_tasks = set()
+    chart_counter = [0]
     for task in section_tasks:
         if task.id in seen_tasks:
             continue
@@ -867,6 +980,9 @@ def build_task_cards(conn, upload, preview, flight, sheets, tasks, *, index=None
         readable_detail = _readable_task_detail(task.detail)
         field_name = task.fields[0] if task.fields else "subresult"
         quick_choices = []
+        risk_tag = ""
+        is_routine_comment = False
+        is_high_risk_region = False
 
         if task.code in ("identity_conflict", "method_conflict"):
             identity_opts = proposal.get("identity_options") or {}
@@ -897,8 +1013,14 @@ def build_task_cards(conn, upload, preview, flight, sheets, tasks, *, index=None
                 title = f"系统提示待核对 · {coord_label}"
                 detail_text = f"系统提示（{coord_label}）：{readable_detail}"
             else:
-                title = f"批注／说明待核对 · {coord_label}"
-                detail_text = f"原件 {coord_label} 的批注／表后说明：{readable_detail}。请核对是否保留正文。"
+                cell_body = primary_cell["text"] or (members_list[0]["raw_value"] if members_list else "")
+                is_routine_comment, risk_tag = _classify_comment_risk(readable_detail, cell_body)
+                if is_routine_comment:
+                    title = f"常规修订批注 · {coord_label}"
+                    detail_text = f"原件 {coord_label} 正文「{cell_body}」与批注修订目标一致（{readable_detail}），可批量确认保留正文。"
+                else:
+                    title = f"批注／说明待核对 · {coord_label}"
+                    detail_text = f"原件 {coord_label} 的批注／表后说明：{readable_detail}。请核对是否保留正文。"
         elif task.code in ("identity", "identity_ambiguity"):
             title = f"{_CODE_TITLES[task.code]} · {coord_label}"
             if task.code == "identity_ambiguity":
@@ -906,10 +1028,22 @@ def build_task_cards(conn, upload, preview, flight, sheets, tasks, *, index=None
                 detail_text = f"原格{label}含多种写法：{readable_detail}。请明确当前解释（影响 {affected} 条结果）。"
             else:
                 detail_text = f"{readable_detail}（影响 {affected} 条结果）"
-            for k, val in (proposal.get("identity_options") or {}).items():
-                if isinstance(val, str):
-                    quick_choices.append({"label": f"采用{k}：{val}", "fields": {field_name: val},
-                                          "operation": "manual", "default_reason": f"核对原件确认采用{val}"})
+            ident_opts = proposal.get("identity_options") or {}
+            if ident_opts:
+                for k, val in ident_opts.items():
+                    if isinstance(val, str):
+                        quick_choices.append({"label": f"采用{k}：{val}", "fields": {field_name: val},
+                                              "operation": "manual", "default_reason": f"核对原件确认采用{val}"})
+            elif task.code == "identity_ambiguity":
+                for opt_val in _extract_ambiguity_options(primary_cell["text"] or readable_detail):
+                    quick_choices.append({
+                        "label": f"采用：{opt_val}",
+                        "fields": {field_name: opt_val},
+                        "operation": "manual",
+                        "default_reason": f"核对原件确认{FIELD_LABELS.get(field_name, field_name)}为「{opt_val}」",
+                    })
+        elif task.code == "region":
+            title, detail_text, is_high_risk_region, risk_tag = _describe_region_task(task, cells_snapshot, chart_counter)
         else:
             title = f"{_CODE_TITLES.get(task_category, _CODE_TITLES.get(task.code, '来源待核对'))} · {coord_label}"
             detail_text = f"{readable_detail}（影响 {affected} 条结果）" if affected else readable_detail
@@ -981,10 +1115,11 @@ def build_task_cards(conn, upload, preview, flight, sheets, tasks, *, index=None
                                            and all("issue_id" in m for m in task.members)))
             if batch_manual:
                 # Empty prefill: only fields the operator actually types are sent.
-                quick_choices.append({"label": "人工核对并填写", "fields": {}, "operation": "manual",
+                manual_btn_label = "修改结果/字段值" if task.code == "source_comment" else "人工核对并填写"
+                quick_choices.append({"label": manual_btn_label, "fields": {}, "operation": "manual",
                                       "requires_input": True, "input_fields": list(task.fields),
                                       "default_reason": "核对原件后人工填写当前有效解释"})
-                manual_entry = {"type": "fields", "label": "人工核对并填写", "fields": list(task.fields)}
+                manual_entry = {"type": "fields", "label": manual_btn_label, "fields": list(task.fields)}
             elif primary_cid:
                 manual_entry = {"type": "drawer", "label": "单格抽屉修改", "candidate_id": primary_cid}
         if manual_entry is None:
@@ -998,10 +1133,49 @@ def build_task_cards(conn, upload, preview, flight, sheets, tasks, *, index=None
             elif "refresh" in task.actions:
                 manual_entry = {"type": "refresh", "label": "刷新后重新核对"}
 
-        if ("exclude" in task.actions and not (task.exception and task.code == "source_revision")
-                and not any(q.get("operation") == "exclude" for q in quick_choices)):
+        # Detect stray table-footer / site-note cells (no test_item and no method, e.g. 'CCIT相城检测').
+        primary_cand = candidates.get(primary_cid) if primary_cid else None
+        is_stray_footer = bool(
+            primary_cand is not None
+            and not (primary_cand.raw_fields.get("test_item") or "").strip()
+            and not (primary_cand.raw_fields.get("method") or "").strip()
+            and "exclude" in task.actions
+        )
+        if is_stray_footer:
+            quick_choices.insert(0, {
+                "label": "标为表底备注（不入库）",
+                "fields": {},
+                "operation": "exclude",
+                "default_reason": "核对原件确认为表底说明/检测地点备注，非正式检测结果，不予入库",
+            })
+
+        # Guardrail: hide dangerous "不采用此记录" on sheet-wide shared header cards (e.g. H1 spec affecting 250 rows)
+        is_sheet_wide_header = task.code in ("identity", "identity_ambiguity") and affected >= 10
+        if (
+            "exclude" in task.actions
+            and not is_sheet_wide_header
+            and not (task.exception and task.code == "source_revision")
+            and not any(q.get("operation") == "exclude" for q in quick_choices)
+        ):
             quick_choices.append({"label": "不采用此记录", "fields": {}, "operation": "exclude",
                                   "default_reason": "确认为无效记录，不予采用"})
+
+        # Graded anti-blind-click risk tiering:
+        # Low-risk repeatable items (row-wide non-result strikethrough, pure charts/normal auxiliary regions,
+        # routine consistent comments where cell text matches target, or strict same-value repeat sources)
+        # may be batch-confirmed; high-risk items (OOS/change/conflict comments, OOS footer regions,
+        # bilingual header conflicts, stray footer notes, collisions) require individual inspection.
+        is_low_risk_batchable = (
+            not is_stray_footer
+            and not task.exception
+            and (
+                (task.code == "source_revision" and "result" not in task.fields and proposal.get("eligible") and proposal.get("operation") == "keep_active")
+                or (task.code == "region" and proposal.get("operation") == "classify" and not is_high_risk_region)
+                or (task.code == "source_comment" and proposal.get("operation") == "keep_body" and is_routine_comment)
+                or (task.code == "history" and proposal.get("eligible") and proposal.get("operation") == "repeat_source")
+            )
+        )
+        risk_level = "low" if is_low_risk_batchable else "high"
 
         task_cards.append({
             "task_id": task.id,
@@ -1026,14 +1200,21 @@ def build_task_cards(conn, upload, preview, flight, sheets, tasks, *, index=None
             "needs_advanced_tool": needs_advanced_tool,
             "revisions": revisions,
             "guidance": guidance,
+            "risk_level": risk_level,
+            "risk_tag": risk_tag,
+            "allow_batch": is_low_risk_batchable,
+            "is_stray_footer": is_stray_footer,
         })
 
+    # Prioritize high-risk items (OOS, header conflicts, collisions) first while keeping sheet order within each tier
+    task_cards.sort(key=lambda c: (0 if c["risk_level"] == "high" else 1))
     return task_cards
 
 
-def build_action_groups(tasks, physical_sheets, section, preview):
+def build_action_groups(tasks, physical_sheets, section, preview, *, task_cards=None):
     from .v5_contracts import ActionGroup, TaskBatchScope
     sheet_tasks = [t for t in tasks if t.section == section and t.proposal.get("eligible") and not t.exception]
+    card_by_id = {c["task_id"]: c for c in (task_cards or ())}
     groups = []
 
     # 1. Standard / item / method revisions (row-wide non-result strikethroughs)
@@ -1080,13 +1261,18 @@ def build_action_groups(tasks, physical_sheets, section, preview):
             base_revision=preview.base_revision,
         ))
 
-    # 4. Auxiliary / unclassified out-of-table regions (B-1)
-    reg_tasks = [t for t in sheet_tasks if t.code == "region" and t.proposal.get("operation") == "classify"]
+    # 4. Low-risk auxiliary regions & embedded charts (excludes high-risk OOS/invalid footer notes when card metadata is present)
+    reg_tasks = [
+        t for t in sheet_tasks
+        if t.code == "region"
+        and t.proposal.get("operation") == "classify"
+        and (t.id not in card_by_id or card_by_id[t.id].get("allow_batch", True))
+    ]
     if reg_tasks:
         groups.append(ActionGroup(
             group_id=f"ag_reg_{section}",
-            title=f"非结果表外区域 {len(reg_tasks)} 处（一键归为 auxiliary）",
-            reason="核对预览中全部坐标与前 30 字摘要后，一键将本表非结果表外区域归类为 auxiliary（不入库）",
+            title=f"表外图表与普通辅助区 {len(reg_tasks)} 处（一键归为 auxiliary）",
+            reason="核对预览中全部图表/辅助区摘要后，一键归类为 auxiliary（不入库）；含 OOS/无效说明的表底备注已单独保留在高风险区",
             scope=TaskBatchScope(section=section, task_ids=tuple(t.id for t in reg_tasks), operation='classify', role=reg_tasks[0].proposal.get('role', 'auxiliary')),
             decision_count=len(reg_tasks),
             affected_result_count=0,
@@ -1106,13 +1292,18 @@ def build_action_groups(tasks, physical_sheets, section, preview):
             base_revision=preview.base_revision,
         ))
 
-    # 6. Source comments & investigation notes review (keep_body)
-    cmt_tasks = [t for t in sheet_tasks if t.code == "source_comment" and t.proposal.get("operation") == "keep_body"]
+    # 6. Low-risk routine consistent comments (keep_body); high-risk OOS/change/conflict comments stay individual!
+    cmt_tasks = [
+        t for t in sheet_tasks
+        if t.code == "source_comment"
+        and t.proposal.get("operation") == "keep_body"
+        and (t.id not in card_by_id or card_by_id[t.id].get("allow_batch", False))
+    ]
     if cmt_tasks:
         groups.append(ActionGroup(
             group_id=f"ag_cmt_{section}",
-            title=f"批注说明 {len(cmt_tasks)} 处",
-            reason="核对批注/调查说明后保留当前有效正文及数值",
+            title=f"常规一致修订批注 {len(cmt_tasks)} 处（一键确认并保留正文）",
+            reason="正文结果已与批注目标值完全一致（不含 OOS/变更/异常），核对预览后一键批量确认保留正文",
             scope=TaskBatchScope(section=section, task_ids=tuple(t.id for t in cmt_tasks), operation='keep_body'),
             decision_count=len(cmt_tasks),
             affected_result_count=len({m["candidate_id"] for t in cmt_tasks for m in t.members if "candidate_id" in m}),

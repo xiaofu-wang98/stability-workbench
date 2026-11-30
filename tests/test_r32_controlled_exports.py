@@ -10,12 +10,15 @@ from openpyxl import load_workbook
 from PIL import Image
 
 from stability_hub.api import create_app
+from stability_hub.matrix_fields import interpret_matrix_fields
 from stability_hub.permissions import Role, actor_for_role
 from stability_hub.plot_axes import axis_range
 from stability_hub.stability_summary import (
+    build_comparability_summary,
     controlled_block,
     controlled_conditions,
     format_location_checkboxes,
+    split_row_display,
     write_controlled_workbook,
 )
 from stability_hub.storage import Store
@@ -25,6 +28,7 @@ from stability_hub.worksheet_confirmation import (
     workbook_rows,
     write_confirmation,
 )
+from stability_hub.xlsx_matrix import parse_matrix_sheet
 
 ADMIN = actor_for_role("admin", "管理员", Role.ADMIN)
 
@@ -53,7 +57,9 @@ def test_confirmation_and_tpl07_have_identical_controlled_layout(tmp_path: Path)
             "子检项/单位\nSub-item & Unit",
             "可接受标准\nAcceptance Criteria",
         ]
-        assert ws["E7"].value == "0M" and ws["E8"].value == "2026-06-01"
+        assert "考察时间（月）" in str(ws["E7"].value)
+        assert ws["E8"].value == "0"
+        assert "计划日期" not in str(ws["E8"].value) and "2026-06-01" not in str(ws["E8"].value)
         assert ws["A9"].value == "1.鉴别"
         assert ws["D9"].value  # Criteria displayed inline in Col D
         assert ws["E9"].value == "与参考品图谱一致"
@@ -241,11 +247,112 @@ def test_changshu_controlled_summary_enhancements(tmp_path: Path):
     block = controlled_block(sheet)
     assert block["header"][2][9] == "□相城工厂X  □常熟工厂C  ☑园区工厂S"
     assert "☑5℃±3℃" in block["header"][2][2]
-    # Body sorted by 6 categories: 1.鉴别 before 6.理化与其它, with category clearly displayed
-    assert "1.鉴别" in block["body"][0][0] and "肽图" in block["body"][0][0]
-    assert "6.理化与其它" in block["body"][1][0] and "pH" in block["body"][1][0]
+    # Route B unified 4-column matrix: Col A=大类, Col B=检验项目（方法）, Col C=子检项/单位, Col D=可接受标准
+    assert block["body"][0][0] == "1.鉴别" and "肽图" in block["body"][0][1]
+    assert block["body"][1][0] == "6.理化与其它" and "pH" in block["body"][1][1]
+    # Comparability multi-batch summary sheet aligns batches across the same 4 left columns
+    second_sheet = {**sheet, "id": "s2", "identity": {**sheet["identity"], "batch": "IP281DSC20240902"}}
+    block2 = controlled_block(second_sheet)
+    comp = build_comparability_summary([block, block2])
+    assert comp["batches"] == ["IP281DSC20240801", "IP281DSC20240902"]
+    assert comp["headers"][:4] == [
+        "大类\nCategory",
+        "检验项目（方法）\nTest Item (Method)",
+        "子检项/单位\nSub-item & Unit",
+        "可接受标准\nAcceptance Criteria",
+    ]
+    assert [r[0] for r in comp["rows"]] == ["1.鉴别", "6.理化与其它"]
     out = tmp_path / "changshu.xlsx"
-    assert write_controlled_workbook(out, [{"sample_type": "DS", "condition": "5±3℃", "blocks": [block]}]) == []
+    assert (
+        write_controlled_workbook(
+            out,
+            [{"sample_type": "DS", "condition": "5℃±3℃", "blocks": [block, block2]}],
+            include_comparability_sheet=True,
+        )
+        == []
+    )
+    wb = load_workbook(out, data_only=False)
+    try:
+        assert wb.sheetnames == ["01 DS", "01 跨批对比"]
+        # Unified 4-column exported sheet also parses back cleanly through xlsx_matrix.parse_matrix_sheet
+        parsed = parse_matrix_sheet(wb["01 DS"])
+        assert parsed is not None
+    finally:
+        wb.close()
+
+
+def test_subitem_split_remark_dedupe_and_parser_unit_guardrail():
+    # 1. Sub-item splits cleanly from Col B into Col C (consistent across Confirmation & Controlled Summary)
+    cat, item_m, sub_u, crit = split_row_display(
+        {
+            "label": "纯度 · SEC-HPLC · Monomer",
+            "method": "SEC-HPLC",
+            "method_version": "not_reported",
+            "unit": "%",
+            "category_name_zh": "2.纯度和杂质",
+            "criteria_text": "单体：≥95.0%",
+        }
+    )
+    assert (cat, item_m, sub_u, crit) == ("2.纯度和杂质", "纯度（SEC-HPLC）", "Monomer / %", "单体：≥95.0%")
+
+    cat2, item_m2, sub_u2, _ = split_row_display(
+        {
+            "label": "不溶性微粒 · 光阻 · ≥10μm · 中国申报",
+            "method": "光阻",
+            "method_version": "",
+            "unit": "",
+            "category_name_zh": "5.安全性",
+        }
+    )
+    assert (cat2, item_m2, sub_u2) == ("5.安全性", "不溶性微粒（光阻）", "≥10μm · 中国申报")
+
+    # 2. Parser unit guardrail: statistical CI "(Cl=95%, P=97.5%)" must NOT pollute unit with "%"
+    fields = interpret_matrix_fields(
+        {
+            "test_item": "剂量准度（称重法（美国申报和欧洲申报））",
+            "criterion": "≥0.5 ml\n(Cl=95%, P=97.5%)",
+            "sample_type": "注射笔",
+            "batch": "E202506003A1",
+            "study": "☑加速",
+            "condition": "25℃±2℃",
+            "time_point": "0M",
+        },
+        "Sheet1",
+    )
+    assert fields["unit"] == ""
+
+    # 3. Repeated multi-point header comments deduplicate into 1 compact line in Confirmation Remark
+    snap = {
+        "snapshot_id": "snap-dedupe",
+        "worksheet": {
+            "project": "IP166E",
+            "name": "Dedupe",
+            "plan_version": 1,
+            "start_date": "2025-07-07",
+            "identity": {"batch": "B1", "sample_type": "DP", "study": "accelerated", "study_id": "S1", "condition": "25℃±2℃", "orientation": ""},
+            "points": [
+                {"id": "p0", "label": "0M", "planned_date": "2025-07-07", "required_row_ids": ["r1"]},
+                {"id": "p1", "label": "1M", "planned_date": "2025-08-07", "required_row_ids": ["r1"]},
+            ],
+            "rows": [{"id": "r1", "label": "聚山梨酯80含量", "method": "HPLC-FLD", "method_version": "", "unit": "%", "category_name_zh": "4.含量", "category_order": 4, "display_order": 1}],
+            "cells": [
+                {"row_id": "r1", "point_id": "p0", "adopted": {"result_version_id": "v0"}},
+                {"row_id": "r1", "point_id": "p1", "adopted": {"result_version_id": "v1"}},
+            ],
+        },
+        "results": {
+            "v0": {"result": {"status": "numeric", "comparator": "eq", "value": "0.018", "raw_text": "0.018", "unit": "%"}},
+            "v1": {"result": {"status": "numeric", "comparator": "eq", "value": "0.018", "raw_text": "0.018", "unit": "%"}},
+        },
+        "result_notes": {
+            "v0": [("src", "C42: 批注:\n作者:\n0.017修改为0.018\n\nA42: 批注:\n作者:\nUV法变更为FLD法，数据更新")],
+            "v1": [("src", "D42: 批注:\n作者:\n0.019修改为0.018\n\nA42: 批注:\n作者:\nUV法变更为FLD法，数据更新")],
+        },
+    }
+    rows = list(workbook_rows(snap))
+    remark_row = next(r for r in rows if r and r[0] == "备注\nRemark")
+    assert remark_row[1].count("UV法变更为FLD法") == 1
+    assert "[0M/1M 聚山梨酯80含量]" in remark_row[1]
 
 
 def test_ph_axis_overview_smart_span_and_export_axis_passthrough(tmp_path: Path, config, context, xlsx):
@@ -304,6 +411,6 @@ def test_ph_axis_overview_smart_span_and_export_axis_passthrough(tmp_path: Path,
             assert exp.status_code == 200, exp.text
             png_bytes = client.get(exp.json()["image_download_url"]).content
             with Image.open(BytesIO(png_bytes)) as img:
-                assert img.size == (1540, 840)
+                assert img.size == (2240, 1240)
                 meta = json.loads(img.info["Description"])
             assert meta["axis"] == trend["axis"]

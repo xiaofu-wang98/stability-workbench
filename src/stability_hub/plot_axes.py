@@ -42,8 +42,12 @@ def axis_range(values, label, unit, mode='overview', lower=None, upper=None):
             return {'mode':mode, 'min':a, 'max':b, 'family':family,
                     'note':'显示尺度，不代表质量标准或可比性接受限度。'}
         elif unit.strip() in {'%', '％'}:
-            family = 'relative_percent'
-            a, b = min(0., lo), max(100., hi*1.1)
+            if 0. <= lo and hi < 1.0:
+                family = 'trace_percent'
+                a, b = min(0., lo), max(hi * 1.35, lo + 0.002, 0.005)
+            else:
+                family = 'relative_percent'
+                a, b = min(0., lo), max(100., hi*1.1)
         else:
             # A minimum 50% magnitude span prevents narrow autoscaling for unknown assays.
             width = max(span*1.3, max(abs(lo), abs(hi), 1e-12)*.5)

@@ -36,7 +36,16 @@ const pointEditor = ref<Worksheet['points'][number]>();
 const protocolForm = ref(false);
 const eventForm = ref(false);
 const headerFields = Object.keys(headerFieldLabels) as HeaderField[];
-const headerForm = ref<Record<HeaderField, string> & { basis: string; metadata_fingerprint?: string }>();
+const headerForm = ref<Record<HeaderField, string> & {
+  header_remark: string;
+  name: string;
+  study: 'long_term' | 'accelerated' | 'stress';
+  condition: string;
+  orientation: string;
+  basis: string;
+  metadata_fingerprint?: string;
+  confirm_result_migration?: boolean;
+}>();
 const headerPreview = ref<HeaderMetadataPreview>();
 const sourceError = ref('');
 const planItems = ref<string[]>([]);
@@ -457,7 +466,17 @@ function choosePoint(event: Event) {
 
 async function openHeaderMetadata() {
   const fields = Object.fromEntries(headerFields.map(field => [field, current[field] ?? ''])) as Record<HeaderField, string>;
-  headerForm.value = { ...fields, basis: '' };
+  const curStudy = (['long_term', 'accelerated', 'stress'].includes(current.identity.study) ? current.identity.study : 'long_term') as 'long_term' | 'accelerated' | 'stress';
+  headerForm.value = {
+    ...fields,
+    header_remark: current.header_remark ?? '',
+    name: current.name ?? '',
+    study: curStudy,
+    condition: current.identity.condition ?? '',
+    orientation: current.identity.orientation ?? '',
+    basis: '',
+    confirm_result_migration: false,
+  };
   const form = headerForm.value;
   headerPreview.value = undefined;
   sourceError.value = '';
@@ -466,6 +485,21 @@ async function openHeaderMetadata() {
     if (headerForm.value === form && preview.revision === current.revision) headerPreview.value = preview;
   } catch (e) {
     if (headerForm.value === form) sourceError.value = (e as Error).message;
+  }
+}
+
+async function submitHeaderMetadata() {
+  if (!headerForm.value) return;
+  try {
+    await submitExtra(headerForm.value, 'header-metadata');
+  } catch {
+    // handled inside submitExtra
+  }
+  if (error.value && error.value.includes('已录入正式结果') && headerForm.value && !headerForm.value.confirm_result_migration) {
+    if (window.confirm(error.value + '\n\n点击「确定」将同步迁移上述结果至新类型/条件并保留完整 GMP 变更轨迹。')) {
+      headerForm.value.confirm_result_migration = true;
+      await submitExtra(headerForm.value, 'header-metadata');
+    }
   }
 }
 
@@ -641,10 +675,31 @@ defineExpose({ begin, beginAndOpenRelease, openRelease });
     <NButton attr-type="submit" type="primary" :disabled="busy || expired">保存时间点</NButton>
     <NButton :disabled="busy" @click="pointEditor = undefined">取消</NButton>
   </form>
-  <form v-if="editing && headerForm" class="extra-form" @submit.prevent="submitExtra(headerForm, 'header-metadata')">
+  <form v-if="editing && headerForm" class="extra-form" @submit.prevent="submitHeaderMetadata">
     <p v-if="current.legacy_location" class="pending">
       旧计划的地点字段待核对：{{ current.legacy_location }}。请按原件确认其归属。
     </p>
+    <label>工作表名称
+      <input v-model="headerForm.name" maxlength="250" :disabled="busy" />
+    </label>
+    <label>稳定性类型（写错可直接更正）
+      <select v-model="headerForm.study" :disabled="busy">
+        <option value="long_term">长期稳定性</option>
+        <option value="accelerated">加速稳定性</option>
+        <option value="stress">强力破坏 / 影响因素</option>
+      </select>
+    </label>
+    <label>考察条件
+      <input v-model="headerForm.condition" maxlength="250" placeholder="如：-80℃±10℃ 或 25℃±2℃ · 60%RH±5%RH" :disabled="busy" />
+    </label>
+    <label>放置方向
+      <select v-model="headerForm.orientation" :disabled="busy">
+        <option value="">方向未注明</option>
+        <option value="正置">正置</option>
+        <option value="倒置">倒置</option>
+        <option value="平放">平放</option>
+      </select>
+    </label>
     <div v-for="field in headerFields" :key="field">
       <label>{{ headerFieldLabels[field] }}
         <textarea v-if="field === 'product_name'" v-model="headerForm[field]" rows="2" maxlength="500" placeholder="待确认" :disabled="busy"></textarea>
@@ -654,6 +709,9 @@ defineExpose({ begin, beginAndOpenRelease, openRelease });
         带入来源{{ headerFieldLabels[field] }}
       </NButton>
     </div>
+    <label>表头备注
+      <textarea v-model="headerForm.header_remark" rows="2" maxlength="1000" placeholder="填写该研究表的表头备注说明（如 0M 引用放行数据、分装要求等）" :disabled="busy"></textarea>
+    </label>
     <WorksheetHeaderSources v-if="headerPreview" :preview="headerPreview" />
     <p v-if="sourceError" role="status">{{ sourceError }}</p>
     <label>修改依据 <input v-model="headerForm.basis" required :disabled="busy"></label>

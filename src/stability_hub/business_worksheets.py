@@ -28,6 +28,52 @@ LEASE_SECONDS = 90
 HEADER_METADATA_FIELDS = ("product_name", "equipment", "protocol_number", "specification_text", "location", "storage_location")
 ADDITIONAL_HEADER_FIELDS = ("product_name", "protocol_number", "specification_text", "storage_location")
 
+STUDY_ZH_LABELS = {
+    "long_term": "长期",
+    "accelerated": "加速",
+    "stress": "强力破坏",
+    "release": "放行",
+}
+
+
+def clean_placeholder(value: str | None) -> str:
+    text = (value or "").strip()
+    if not text or text.startswith("原文未注明") or text in {"未注明", "not_reported"}:
+        return ""
+    return text
+
+
+def infer_orientation_from_text(*texts: str | None) -> str:
+    combined = " ".join((t or "") for t in texts if t)
+    if not combined:
+        return ""
+    has_up = bool("正置" in combined or "upright" in combined.casefold())
+    has_inv = bool("倒置" in combined or "inverted" in combined.casefold())
+    has_hor = bool("平放" in combined or "horizontal" in combined.casefold())
+    found = [lbl for flag, lbl in ((has_up, "正置"), (has_inv, "倒置"), (has_hor, "平放")) if flag]
+    return found[0] if len(found) == 1 else ""
+
+
+def format_worksheet_display_name(
+    batch: str,
+    sample_type: str = "",
+    study: str = "",
+    condition: str = "",
+    orientation: str = "",
+    study_id: str = "",
+    presentation: str = "",
+) -> str:
+    clean_batch = clean_placeholder(batch)
+    clean_study_id = clean_placeholder(study_id)
+    clean_pres = clean_placeholder(presentation)
+    study_zh = STUDY_ZH_LABELS.get(study, study)
+    orient = orientation.strip() or infer_orientation_from_text(condition)
+    cond_parts = [p.strip() for p in (condition or "").split("·") if p.strip() and p.strip() not in {"正置", "倒置", "平放"}]
+    clean_cond = " · ".join(cond_parts)
+    tag = "".join(p for p in (sample_type, study_zh, orient) if p)
+    parts = [p for p in (clean_batch, tag, clean_cond, clean_study_id, clean_pres) if p]
+    return " · ".join(dict.fromkeys(parts)) or clean_batch or "未命名研究表"
+
 
 def adopted_scope(conn, project, batch):
     return [(value, StabilityRecord.model_validate_json(value['record_json']))
@@ -182,6 +228,7 @@ class CreateWorksheet(Model):
     protocol_number: str = Field(default="", max_length=500)
     specification_text: str = Field(default="", max_length=500)
     storage_location: str = Field(default="", max_length=500)
+    header_remark: str = Field(default="", max_length=1000)
     idempotency_key: Text
     name: Text
     identity: StudyIdentity
@@ -200,6 +247,8 @@ class CreateWorksheet(Model):
     sample_id: Text | None = None
     material_stage: str = Field(default="", max_length=250)
     packaging: str = Field(default="", max_length=250)
+    process_scale: str = Field(default="", max_length=100)
+    batch_phase: str = Field(default="", max_length=100)
     item_standards: dict[str, tuple[SpecificationCriterion, ...]] = Field(default_factory=dict, max_length=150)
     row_criteria: dict[str, WorksheetCriteria] = Field(default_factory=dict, max_length=150)
     protocol_row_items: dict[int, tuple[Text, ...]] = Field(default_factory=dict, max_length=150)
@@ -221,6 +270,12 @@ class EditWorksheetMetadata(WorksheetMutation):
     protocol_number: str | None = Field(default=None, max_length=500)
     specification_text: str | None = Field(default=None, max_length=500)
     storage_location: str | None = Field(default=None, max_length=500)
+    header_remark: str | None = Field(default=None, max_length=1000)
+    name: str | None = Field(default=None, max_length=250)
+    study: Literal["long_term", "accelerated", "stress"] | None = None
+    condition: str | None = Field(default=None, max_length=250)
+    orientation: str | None = Field(default=None, max_length=100)
+    confirm_result_migration: bool = False
     basis: Text
     metadata_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
@@ -507,7 +562,7 @@ class BusinessWorksheets:
             if not creation["copy_standards"]:
                 del creation["copy_standards"]
             for key in (*HEADER_METADATA_FIELDS, "custom_items", "item_standards", "protocol_row_items", "row_criteria",
-                        "material_stage", "packaging"):
+                        "material_stage", "packaging", "process_scale", "batch_phase"):
                 if not creation[key]:
                     del creation[key]
             payload = {"worksheet_create": creation}
@@ -523,6 +578,7 @@ class BusinessWorksheets:
                     batch=identity.batch, material_stage=request.material_stage,
                     sample_type=identity.sample_type, presentation=identity.presentation,
                     packaging=request.packaging, purpose=identity.purpose,
+                    process_scale=request.process_scale, batch_phase=request.batch_phase,
                 ), actor)
                 request = request.model_copy(update={"sample_id": sample["id"]})
             if (self.enforce_formal_sample_binding and not request.sample_id
@@ -661,6 +717,8 @@ class BusinessWorksheets:
                     metadata, request.metadata_fingerprint,
                 )
             source.update(metadata)
+            if request.header_remark.strip():
+                source["header_remark"] = request.header_remark.strip()
             points = ordered_points(add_points([], request.points, rows, request.start_date))
             if request.protocol_row_items:
                 source["pending_release_references"] = self._pending_protocol_release(
@@ -924,33 +982,138 @@ class BusinessWorksheets:
             conn.execute("BEGIN IMMEDIATE")
             sheet = self._sheet(conn, sheet_id)
             project = sheet["project"]
+            optional_fields = (*ADDITIONAL_HEADER_FIELDS, "header_remark", "name", "study", "condition", "orientation")
             changes_requested = request.model_dump(mode="json", exclude={
-                field for field in ADDITIONAL_HEADER_FIELDS if getattr(request, field) is None
+                field for field in optional_fields if getattr(request, field) is None
             })
+            if not request.confirm_result_migration:
+                changes_requested.pop("confirm_result_migration", None)
             payload = {"worksheet_header_metadata": sheet_id, **changes_requested}
             prior = replay(conn, project, actor, request.idempotency_key, payload)
             if prior is not None:
                 return prior
             self._check_mutation(conn, sheet, request, actor)
             plan = self._plan(conn, sheet)
-            before = {field: plan.get(field, "") for field in HEADER_METADATA_FIELDS}
-            after = {**before, **{field: changes_requested[field].strip()
-                                 for field in HEADER_METADATA_FIELDS if field in changes_requested}}
+            before = {field: plan.get(field, "") for field in (*HEADER_METADATA_FIELDS, "header_remark")}
+            after = {
+                **before,
+                **{field: changes_requested[field].strip() for field in (*HEADER_METADATA_FIELDS, "header_remark") if field in changes_requested},
+            }
             changed = {field: value for field, value in after.items() if value != before[field]}
             for field in ("protocol_number", "specification_text"):
                 if field in changes_requested and field not in plan:
                     changed[field] = after[field]  # An explicit blank also suppresses a legacy display fallback.
             if after["location"] and self._legacy_location(conn, sheet, plan):
                 changed["location"] = after["location"]
-            if not changed:
+
+            # Check audited StudyIdentity changes (study type / condition / orientation) + optional worksheet name
+            identity = StudyIdentity.model_validate_json(sheet["identity_json"])
+            identity_updates: dict[str, str] = {}
+            if request.study is not None and request.study != identity.study:
+                identity_updates["study"] = request.study
+            if request.condition is not None and request.condition.strip() and request.condition.strip() != identity.condition:
+                identity_updates["condition"] = request.condition.strip()
+            if request.orientation is not None and request.orientation.strip() != identity.orientation:
+                identity_updates["orientation"] = request.orientation.strip()
+
+            new_name = request.name.strip() if request.name is not None and request.name.strip() else sheet["name"]
+            name_changed = new_name != sheet["name"]
+
+            if not changed and not identity_updates and not name_changed:
                 response = {"id": sheet_id, "revision": sheet["revision"], "plan_version": sheet["plan_version"],
                             "project_revision": project_row(conn, project)["revision"]}
             else:
-                identity = StudyIdentity.model_validate_json(sheet["identity_json"])
-                sources = confirmed_metadata_sources(conn, project, identity, changed, request.metadata_fingerprint)
+                detail: dict[str, object] = {"before": before, "after": after}
+                header_changed_only = {k: v for k, v in changed.items() if k in HEADER_METADATA_FIELDS}
+                if header_changed_only:
+                    sources = confirmed_metadata_sources(conn, project, identity, header_changed_only, request.metadata_fingerprint)
+                    detail["metadata_sources"] = sources
+
+                migrated_count = 0
+                if identity_updates:
+                    new_identity = identity.model_copy(update=identity_updates)
+                    slot_sample = sheet["sample_id"] or identity.sample_id
+                    new_identity_json = new_identity.model_dump_json(exclude={"sample_id"} if not slot_sample else set())
+                    conflict = conn.execute(
+                        "SELECT id FROM business_worksheets WHERE project=? AND identity_json=? AND id<>? AND deleted_at IS NULL",
+                        (project, new_identity_json, sheet_id),
+                    ).fetchone()
+                    if conflict:
+                        raise WorkflowError("worksheet_exists", "目标稳定性类型/条件下已存在另一张研究工作表，无法重复变更。", 409)
+
+                    # Compute old -> new slot mapping & check for existing results or cross-sheet slot collisions
+                    slot_transitions = []
+                    existing_adopted_items = []
+                    for row in plan["rows"]:
+                        for point in plan["points"]:
+                            old_key = self._key(sheet, identity, row, point)
+                            new_key = self._key(sheet, new_identity, row, point)
+                            old_slot, new_slot = old_key.slot_id, new_key.slot_id
+                            owner = conn.execute("SELECT sheet_id FROM business_worksheet_slots WHERE slot_id=?", (new_slot,)).fetchone()
+                            if owner and owner["sheet_id"] != sheet_id:
+                                raise WorkflowError("worksheet_slot_overlap", "修改后的稳定性类型或条件与另一张研究表的槽位重叠。", 409)
+                            old_adopted = adopted(conn, project, old_slot)
+                            slot_transitions.append((row, point, old_slot, new_slot, new_key, old_adopted))
+                            if old_adopted is not None and old_slot != new_slot:
+                                existing_adopted_items.append((row, point, old_slot, new_slot, new_key, old_adopted))
+
+                    if existing_adopted_items and not request.confirm_result_migration:
+                        raise WorkflowError(
+                            "worksheet_identity_has_results",
+                            f"该研究表已有 {len(existing_adopted_items)} 条已录入正式结果；修改稳定性类型/条件将同步迁移这些结果至新槽位并留存完整 GMP 变更轨迹，请确认后再次提交。",
+                            409,
+                        )
+
+                    # Atomically migrate existing adopted results with full GMP invalidation + new immutable version lineage
+                    for row, point, old_slot, new_slot, new_key, old_adopted in existing_adopted_items:
+                        old_rec = StabilityRecord.model_validate_json(old_adopted["record_json"])
+                        migrated_rec = old_rec.model_copy(update={"key": new_key})
+                        self.result_versions.invalidate_in_transaction(
+                            conn,
+                            old_adopted,
+                            reason=f"研究表稳定性类型/条件更正迁移（{identity.study}->{new_identity.study}）：{request.basis}",
+                            actor=actor,
+                            locked_sheet_id=sheet_id,
+                        )
+                        self.result_versions.record_worksheet_result(
+                            conn,
+                            migrated_rec,
+                            actor=actor,
+                            previous=None,
+                            current=None,
+                            intent="initial",
+                            reason=f"研究表稳定性类型/条件更正迁移（原槽位 {old_slot}）：{request.basis}",
+                            source={
+                                "kind": "worksheet_identity_migration",
+                                "worksheet_id": sheet_id,
+                                "previous_version_id": old_adopted["id"],
+                                "previous_slot_id": old_slot,
+                                "basis": request.basis,
+                            },
+                        )
+                        migrated_count += 1
+
+                    # Rebuild slot bindings and update worksheet identity_json (delete child tables before parent FK)
+                    conn.execute("DELETE FROM worksheet_result_positions WHERE sheet_id=?", (sheet_id,))
+                    conn.execute("DELETE FROM worksheet_position_conflicts WHERE sheet_id=?", (sheet_id,))
+                    conn.execute("DELETE FROM business_worksheet_slots WHERE sheet_id=?", (sheet_id,))
+                    for row, point, _old_slot, new_slot, _new_key, _old_ad in slot_transitions:
+                        conn.execute("INSERT INTO business_worksheet_slots VALUES (?,?)", (new_slot, sheet_id))
+                        conn.execute("INSERT INTO worksheet_result_positions VALUES (?,?,?,?)", (sheet_id, row["id"], point["id"], new_slot))
+                    conn.execute("UPDATE business_worksheets SET identity_json=? WHERE id=?", (new_identity_json, sheet_id))
+                    detail["identity_before"] = identity.model_dump()
+                    detail["identity_after"] = new_identity.model_dump()
+                    detail["migrated_results_count"] = migrated_count
+
+                if name_changed:
+                    conn.execute("UPDATE business_worksheets SET name=? WHERE id=?", (new_name, sheet_id))
+                    detail["name_before"] = sheet["name"]
+                    detail["name_after"] = new_name
+
                 plan.update(changed)
-                response = self._write_plan(conn, sheet, plan, actor, request.basis, "worksheet_header_metadata",
-                                            detail={"before": before, "after": after, "metadata_sources": sources})
+                response = self._write_plan(conn, sheet, plan, actor, request.basis, "worksheet_header_metadata", detail=detail)
+                if migrated_count:
+                    response["migrated_results_count"] = migrated_count
             remember(conn, project, actor, request.idempotency_key, payload, response)
             return response
 

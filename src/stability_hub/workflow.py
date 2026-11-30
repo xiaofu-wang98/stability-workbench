@@ -325,7 +325,12 @@ class Workflow:
                 if prior["request_hash"] != request_hash:
                     raise WorkflowError("idempotency_conflict", "上传幂等键已用于不同文件或上下文。", 409)
                 return self._preview(conn, prior, actor)
-            identical = conn.execute('SELECT * FROM workflow_uploads WHERE project=? AND source_hash=? ORDER BY sequence LIMIT 1', (project, sha)).fetchone()
+            identical = conn.execute(
+                "SELECT * FROM workflow_uploads WHERE project=? AND source_hash=? "
+                "AND COALESCE(json_extract(context_json, '$.role'), 'stability_source')=? "
+                "ORDER BY sequence LIMIT 1",
+                (project, sha, context.role),
+            ).fetchone()
             if identical and deduplicate:
                 return self._preview(conn, identical, actor).model_copy(update={'duplicate_source': True})
         with TemporaryDirectory(prefix="hub-upload-") as temp:
@@ -344,7 +349,12 @@ class Workflow:
                 raise WorkflowError("source_changed", "保存的原件哈希不匹配。", 409) from None
         with self.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            identical = conn.execute('SELECT * FROM workflow_uploads WHERE project=? AND source_hash=? ORDER BY sequence LIMIT 1', (project, sha)).fetchone()
+            identical = conn.execute(
+                "SELECT * FROM workflow_uploads WHERE project=? AND source_hash=? "
+                "AND COALESCE(json_extract(context_json, '$.role'), 'stability_source')=? "
+                "ORDER BY sequence LIMIT 1",
+                (project, sha, context.role),
+            ).fetchone()
             if identical and deduplicate:
                 return self._preview(conn, identical, actor).model_copy(update={'duplicate_source': True})
             prior = conn.execute("SELECT * FROM workflow_uploads WHERE project=? AND uploaded_by=? AND client_key=?",

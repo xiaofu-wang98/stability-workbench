@@ -290,6 +290,21 @@ class SheetCommitResult(Model):
 
 class SyncWorksheetsRequest(Model):
     material_stages: dict[str, str] = Field(default_factory=dict)
+    process_scales: dict[str, str] = Field(default_factory=dict)
+    batch_phases: dict[str, str] = Field(default_factory=dict)
+
+
+class CommittedMetadataUpdate(Model):
+    section: SectionName
+    batch: str | None = None
+    orientation: Literal['', '正置', '倒置', '平放'] | None = None
+    specification_text: str | None = Field(default=None, max_length=500)
+    protocol_number: str | None = Field(default=None, max_length=500)
+    storage_location: str | None = Field(default=None, max_length=500)
+    material_stage: str | None = Field(default=None, max_length=250)
+    process_scale: str | None = Field(default=None, max_length=100)
+    batch_phase: str | None = Field(default=None, max_length=100)
+    reason: Text = '在导入页补全研究表元数据与显示名称'
 
 
 class ManualResult(Model):

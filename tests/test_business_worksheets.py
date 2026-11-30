@@ -324,8 +324,13 @@ def test_release_reference_freezes_source_without_creating_stability_result(tmp_
         document = Document(BytesIO(client.get(generated.json()["word_download_url"]).content))
         texts = [cell.text for table in document.tables for row in table.rows for cell in row.cells]
         assert any("引用放行" in value for value in texts)
-        assert any("研究表已关联：1–3 mg/ml" in value for value in texts)
-        assert original in texts and "2.20" in texts
+        assert "1–3 mg/ml" in texts and "2.20" in texts
+        from zipfile import ZipFile
+
+        with ZipFile(BytesIO(client.get(generated.json()["download_url"]).content)) as bundle:
+            snapshot = json.loads(bundle.read("snapshot.json"))
+        assert any(e.get("release", {}).get("result_version_id") == original
+                   for e in snapshot["worksheet_evidence"].values())
         assert "AE-TEST-001" in texts and "复测说明已核对" in texts
         assert generated.json()["result_count"] == 1
         base = "/api/v1/projects/PROJECT-P"
