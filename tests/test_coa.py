@@ -47,7 +47,10 @@ def test_coa_word_round_trip_and_version_guard(tmp_path):
             if value:
                 table.cell(row, column).text = value
     original = content(doc)
-    with TestClient(create_app(store, [ProjectConfig(project='P')], actor)) as client:
+    app = create_app(store, [ProjectConfig(project='P'), ProjectConfig(project='TEST')], actor)
+    with store.connect() as conn:
+        conn.execute("UPDATE workflow_projects SET purpose='sandbox' WHERE project='TEST'")
+    with TestClient(app) as client:
         blocked = client.post('/api/v1/projects/TEST/previews',
                               headers={'Idempotency-Key': 'sandbox-history'},
                               files={'file': ('history.xlsx', b'not parsed in sandbox')})

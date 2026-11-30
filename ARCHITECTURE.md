@@ -1,25 +1,37 @@
-# 稳研工作台架构
+# 系统架构
 
-工作台是本机运行的 Python 模块化单体。浏览器经 FastAPI 调用业务服务，业务服务用 SQLite 事务持久化状态，按需生成 Excel、Word 或趋势图。
+```mermaid
+flowchart LR
+    User["浏览器"] --> Vue["Vue 工作台 /workbench/"]
+    Vue --> API["FastAPI /api/v1"]
+    API --> Workflow["来源核对、结果版本与研究表"]
+    API --> Delivery["受控交付与版本比较"]
+    API --> Scan["PDF 归档、页核对与条款登记"]
+    Workflow --> SQLite["SQLite 当前结构"]
+    Workflow --> Originals["冻结来源文件"]
+    Delivery --> SQLite
+    Delivery --> Exports["验证后保存的 Office / PNG 交付"]
+    Scan --> Archive["按 SHA-256 归档的 PDF 与核对记录"]
+    Scan -. "接入后" .-> OCR["公司 OCR API"]
+```
+
+## 运行边界
+
+`start.py` 组合 SQLite `Store`、当前业务服务、FastAPI 和 Vite 产物。默认只监听回环地址。根路径跳转 `/workbench/`，前端哈希路由负责项目、研究表、导入、质量标准、CoA、扫描、趋势和交付。刷新时浏览器重新载入同一 Vue 应用，项目与导入来源等可恢复参数由 Vue 路由处理。
+
+`api.py` 负责分发、请求校验、权限入口和 HTTP 错误转换。业务服务各自执行权限和写入前提检查。`Workflow` 负责项目配置、来源解析和候选编排。来源核对、整表提交、结果版本、研究表及交付按职责分在独立模块。
+
+研究表在线编辑器属于当前 Vue 构建。`WorksheetEditor.vue` 处理编辑租约、应检格校验、本地草稿和结果保存。进入编辑时懒加载 `worksheet/mountWorksheet.js`，后者负责 Univer 表格交互和展示坐标转换。结果身份、采用与复核仍由服务端负责。
+
+## 存储与一致性
 
 | 位置 | 职责 |
-|---|---|
-| `start.py`、`setup.cmd`、`start.cmd` | 创建环境、构建两个界面、选择数据目录并启动应用 |
-| `frontend/workbench/src/` | Vue 工作台。主要入口包括导入、建研究表、研究表编辑、质量标准、项目结果、趋势和交付 |
-| `frontend/v3/`、`app.html` | 旧版来源核对及兼容页面。修改前者后用 `frontend/v3/build.py` 构建已跟踪的 `app.html` |
-| `src/stability_hub/api.py`、`workflow_contracts.py`、`contracts/v1/` | HTTP 入口、请求模型和共享契约 |
-| `protocol_preview.py`、`specification_preview.py`、`stability_summary.py`、`xlsx_matrix.py` | 识别 Word 方案与标准、历史汇总表，保留来源和待核对信息 |
-| `workflow.py`、`mapping.py`、`identity_associations.py`、`assay_catalog.py` | 导入核对、身份与检项关联、预检和提交 |
-| `worksheet_seed.py`、`business_worksheets.py`、`worksheet_roundtrip.py`、`coa.py` | 研究计划草稿和版本、表内编辑、模板差异回传、样品与 COA |
-| `result_versions.py`、`result_display.py`、`study_reports.py`、`stability_matrix_report.py` | 结果版本、当前采用值、趋势及报告快照 |
-| `storage.py`、`migrations.py`、`scripts/backup.py` | SQLite 初始化和迁移，备份和完整性核对 |
-| `tests/` | 用隔离库及合成文档回归业务规则 |
+| --- | --- |
+| `history.sqlite` | 项目配置、来源索引、候选、正式结果版本、计划、审计、标准及交付索引。启用外键和 WAL |
+| `sources/` | 冻结上传原件。读取和分发前按业务路径核验其 SHA-256 |
+| `workflow-exports/` | 已生成交付、核验所需快照和关联文件 |
+| `pdf-ocr/<sha256>/` | 扫描件原件、文件名、识别页及人工核对记录 |
+| `src/stability_hub/schema.sql` | 当前结构、索引和触发器。初始化时一次性装载 |
+| `src/stability_hub/data/platform_catalog_seed.json` | 平台检项及其受控别名，独立于项目与结果 |
 
-## 关键业务链路
-
-1. **原件到正式结果。** 先保存原件与来源坐标，再解析候选、核对检项和样品身份、执行预检并事务提交。无法确定的身份进入人工核对。正式版本、来源和处理记录支持回查。
-2. **方案与标准到研究表。** 选择方案矩阵，按原行、时间列配置检测；用项目、材料和用途核对标准。草稿可分次保存。正式研究计划包含独立的检项行、应检时间点和标准原文引用。
-3. **样品到 0M。** 样品身份包括项目、批号、材料类别等。COA 支持网页录入和模板回传。研究表按样品及检项选择可核验的放行版本，旧引用在来源变化后进入待复核。
-4. **结果到交付。** 首次检测、复测、更正、采用及作废保留版本。当前矩阵、趋势和新报告使用当前状态。已生成报告保留交付时的证据。
-
-开发验证使用独立数据目录。数据库、真实业务文件以及逐份验收证据在本地保存。更多规则可参阅 [主要规则](docs/主要规则.md) 和 [脚本职责](docs/脚本职责.md)。
+事务变更通常检查 revision、明确的来源或记录范围、预览指纹和幂等键。原件、原始事实与结果版本各自保留。读结果和生成交付使用确定的快照范围。旧版 SQLite 在进入当前初始化、业务读取或写入之前由格式检查拒绝。备份及恢复应移动整个交付版数据目录所需的数据库和文件，详见 [部署运维](docs/部署运维与OCR接入.md)。

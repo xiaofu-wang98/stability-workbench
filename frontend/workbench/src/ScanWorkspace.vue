@@ -15,6 +15,7 @@ type Page = { page: number; review: Review; lines: { text: string; score: number
 type Scan = Summary & { pages: Page[] };
 const scans = ref<Summary[]>([]);
 const scan = ref<Scan>();
+const recognitionAvailable = ref(false);
 const pageNumber = ref(1);
 const error = ref('');
 const busy = ref(false);
@@ -61,6 +62,8 @@ async function run(action: () => Promise<void>) {
 }
 onMounted(() => run(async () => {
   await refresh();
+  const capabilities = await api<{ recognition_available: boolean }>('/pdf-ocr/capabilities').catch(() => null);
+  recognitionAvailable.value = capabilities?.recognition_available === true;
   const requested = String(route.query.scan || '');
   if (requested) {
     await open(requested);
@@ -72,7 +75,7 @@ async function open(id: string) {
   clearTimeout(timer);
   scan.value = await api<Scan>('/pdf-ocr/' + id);
   if (disposed) return;
-  if (scan.value.status === 'running') {
+  if (recognitionAvailable.value && scan.value.status === 'running') {
     scheduleRefresh(id);
   } else await refresh();
 }
@@ -108,7 +111,7 @@ function upload(event: Event) {
 }
 function command(action: 'start' | 'cancel') {
   const id = scan.value?.id;
-  if (!id) return;
+  if (!id || !recognitionAvailable.value) return;
   return run(async () => {
     await api('/pdf-ocr/' + id + '/' + action, { method: 'POST' });
     await open(id);
@@ -163,6 +166,7 @@ function saveSpecification() {
   <NAlert v-if="error" type="error" role="alert">{{ error }}</NAlert>
   <section class="panel">
     <h2>扫描原件</h2>
+    <NAlert v-if="!recognitionAvailable" type="info">公司 OCR 识别服务尚未接入。可继续归档 PDF、核对原件和手工登记标准条款。</NAlert>
     <label>选择 PDF <input type="file" accept=".pdf,application/pdf" :disabled="busy" @change="upload"></label>
     <ul class="list"><li v-for="item in scans" :key="item.id">
       <NButton text :disabled="busy" @click="select(item.id)">{{ item.filename }}</NButton>
@@ -174,10 +178,12 @@ function saveSpecification() {
     <p role="status">{{ state[scan.status] }} · 已读取 {{ scan.pages.length }} 页</p>
     <div class="scan-controls">
       <a :href="sourceUrl" target="_blank" rel="noopener">打开原件第 {{ pageNumber }} 页</a>
-      <NButton v-if="scan.status === 'running'" :disabled="busy" @click="command('cancel')">取消识别</NButton>
-      <NButton v-else-if="scan.status !== 'completed'" type="primary" :disabled="busy" @click="command('start')">开始识别</NButton>
+      <template v-if="recognitionAvailable">
+        <NButton v-if="scan.status === 'running'" :disabled="busy" @click="command('cancel')">取消识别</NButton>
+        <NButton v-else-if="scan.status !== 'completed'" type="primary" :disabled="busy" @click="command('start')">开始识别</NButton>
+      </template>
     </div>
-    <NAlert v-if="scan.status === 'failed'" type="error">识别失败。可以重试，或查看本地识别日志。</NAlert>
+    <NAlert v-if="scan.status === 'failed'" type="error">识别失败。{{ recognitionAvailable ? '可重试或继续核对原件。' : '可继续核对原件。' }}</NAlert>
     <template v-if="scan.pages.length">
       <p>识别结果待与原件核对。</p>
       <NSelect :value="pageNumber" :disabled="busy || editing || registering" :options="scan.pages.map(page => ({ value: page.page, label: '第 ' + page.page + ' 页' }))" @update:value="pageNumber = $event" />

@@ -18,6 +18,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from lxml.etree import XMLSyntaxError
 
+from .scan_archive import OcrProvider, ScanArchive
+
 from .source_tables import SourceTables
 from .business_worksheets import ArchiveStudyObject, EditPointMetadata, EditWorksheetMetadata, LinkWorksheetSample, RemoveWorksheetRow, StopWorksheetChecks
 from .assay_catalog import RegisterComponents, catalog, register_components
@@ -96,9 +98,8 @@ class WorksheetDraftInput(BaseModel):
     protocol_table: str = Field(default='', max_length=10)
     copy_source: str = Field(default='', max_length=100)
 
-
-def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, workbench=None, origins=(),
-               enforce_formal_sample_binding=False):
+def create_app(store, configs, actor: Actor, *, api_token=None, workbench=None, origins=(),
+               enforce_formal_sample_binding=False, ocr_provider: OcrProvider | None = None):
     from . import __version__
 
     @asynccontextmanager
@@ -106,23 +107,34 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
         try:
             yield
         finally:
-            ocr.close()
+            scans.close()
 
     app = FastAPI(title="Stability Data Hub", version=__version__, lifespan=lifespan)
     import subprocess
     code_root = Path(__file__).resolve().parents[2]
-    try:
-        build_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=code_root, text=True, timeout=3).strip()
-        dirty = bool(subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=code_root, text=True, timeout=3).strip())
-    except (OSError, subprocess.SubprocessError):
-        build_commit, dirty = 'unknown', None
+    build_commit, dirty = 'unknown', None
+    if (code_root / '.git').exists():
+        git_options = dict(cwd=code_root, text=True, timeout=3, stderr=subprocess.DEVNULL)
+        try:
+            build_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], **git_options).strip()
+            dirty = bool(subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'],
+                                                 **git_options).strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            manifest = json.loads((code_root / 'build-info.json').read_text(encoding='utf-8'))
+            candidate = manifest.get('code_commit', '') if isinstance(manifest, dict) else ''
+            if isinstance(candidate, str) and re.fullmatch(r'[0-9a-f]{40}', candidate):
+                build_commit = candidate
+        except (OSError, ValueError):
+            pass
     workflow = Workflow(store)
     for config in configs:
         workflow.configure(config)
     versions, exports = ResultVersions(workflow), ExcelExports(workflow)
     worksheets = BusinessWorksheets(workflow, versions, enforce_formal_sample_binding=enforce_formal_sample_binding)
-    from .pdf_ocr import PdfOcr
-    ocr = PdfOcr(store.home, code_root)
+    scans = ScanArchive(store.home, ocr_provider)
     app.state.actor, app.state.api_token, app.state.workflow = actor, api_token, workflow
 
     @app.get('/health', include_in_schema=False)
@@ -363,8 +375,8 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
         require(operator, Capability.EXPORT)
         attachment = None
         if scan_id:
-            ocr.original(scan_id)
-            attachment = {'id': scan_id, 'filename': ocr.filename(scan_id)}
+            scans.original(scan_id)
+            attachment = {'id': scan_id, 'filename': scans.filename(scan_id)}
         return create_confirmation(
             worksheets,
             sheet_id,
@@ -1007,41 +1019,46 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
     @app.get('/api/v1/pdf-ocr')
     def list_ocr(operator: ActorDependency):
         require(operator, Capability.VIEW)
-        return ocr.list()
+        return scans.list()
 
     @app.post('/api/v1/pdf-ocr', status_code=201)
     def archive_scan(operator: ActorDependency, file: Annotated[UploadFile, File()]):
         require(operator, Capability.PREVIEW)
         try:
-            return {'id': ocr.archive(file.file.read(20 * 1024 * 1024 + 1), file.filename or 'scan.pdf')}
+            return {'id': scans.archive(file.file.read(20 * 1024 * 1024 + 1), file.filename or 'scan.pdf')}
         finally:
             file.file.close()
+
+    @app.get('/api/v1/pdf-ocr/capabilities')
+    def scan_capabilities(operator: ActorDependency):
+        require(operator, Capability.VIEW)
+        return scans.capabilities()
 
     @app.get('/api/v1/pdf-ocr/{identifier}')
     def read_ocr(identifier: str, operator: ActorDependency):
         require(operator, Capability.VIEW)
-        return ocr.read(identifier)
+        return scans.read(identifier)
 
     @app.post('/api/v1/pdf-ocr/{identifier}/start')
     def start_ocr(identifier: str, operator: ActorDependency):
         require(operator, Capability.PREVIEW)
-        return ocr.start(identifier)
+        return scans.start(identifier)
 
     @app.post('/api/v1/pdf-ocr/{identifier}/cancel')
     def cancel_ocr(identifier: str, operator: ActorDependency):
         require(operator, Capability.PREVIEW)
-        return ocr.cancel(identifier)
+        return scans.cancel(identifier)
 
     @app.put('/api/v1/pdf-ocr/{identifier}/pages/{number}/review')
     def save_ocr_page_review(identifier: str, number: int, command: OcrPageReview, operator: ActorDependency):
         require(operator, Capability.PREVIEW)
-        return ocr.save_review(identifier, number, command.revision, command.lines)
+        return scans.save_review(identifier, number, command.revision, command.lines)
 
     @app.post('/api/v1/pdf-ocr/{identifier}/specification', status_code=201)
     def save_scan_specification(identifier: str, command: ScanSpecification, operator: ActorDependency):
         require(operator, Capability.PREVIEW)
         from .specification_preview import reviewed_scan_criteria
-        scan = ocr.read(identifier)
+        scan = scans.read(identifier)
         page = next((page for page in scan['pages'] if page['page'] == command.page), None)
         if command.manual_page:
             if any(row.table or row.column for row in command.rows):
@@ -1056,7 +1073,7 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
             preview['manual_page_review'] = True
         encoded_preview = json.dumps(preview, ensure_ascii=False, sort_keys=True)
         version = hashlib.sha256(encoded_preview.encode('utf-8')).hexdigest()
-        original = ocr.original(identifier).read_bytes()
+        original = scans.original(identifier).read_bytes()
         filename = scan['filename']
         with store.connect() as conn:
             conn.execute('INSERT OR IGNORE INTO specifications(id,filename,source,preview_json) VALUES (?,?,?,?)',
@@ -1066,7 +1083,7 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
     @app.get('/api/v1/pdf-ocr/{identifier}/file')
     def scan_file(identifier: str, operator: ActorDependency):
         require(operator, Capability.VIEW)
-        return FileResponse(ocr.original(identifier), media_type='application/pdf')
+        return FileResponse(scans.original(identifier), media_type='application/pdf')
 
     @app.post('/api/v1/intake/inspect')
     def inspect_upload(operator: ActorDependency, file: Annotated[UploadFile, File()]):
@@ -1536,7 +1553,7 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
         attachment = json.loads(row['snapshot_json']).get('attachment') if row else None
         if not attachment:
             raise WorkflowError('export_attachment_missing', '此交付没有扫描附件。', 404)
-        return FileResponse(ocr.original(attachment['id']), filename=attachment['filename'], media_type='application/pdf')
+        return FileResponse(scans.original(attachment['id']), filename=attachment['filename'], media_type='application/pdf')
 
     from .comparability import StudySave, StudyQuery, QuickCompare
     from .study_reports import ReportRequest
@@ -1932,22 +1949,6 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
     if workbench:
         app.mount('/workbench', StaticFiles(directory=workbench, html=True), name='workbench')
 
-    if frontend or workbench:
-        @app.get("/assets/worksheet/{filename}", include_in_schema=False)
-        def worksheet_asset(filename: str):
-            directory = code_root / "frontend" / "v3" / "univer" / "dist"
-            if filename not in {"editor.js", "editor.css"} or not (directory / filename).is_file():
-                raise WorkflowError("worksheet_editor_unavailable", "研究工作表组件尚未构建。", 404)
-            return FileResponse(directory / filename)
-
-    if frontend:
-        frontend_path = Path(frontend).resolve()
-
-        @app.get("/legacy" if workbench else "/", include_in_schema=False)
-        def index():
-            return FileResponse(frontend_path, media_type="text/html")
-
-    if workbench:
         @app.get('/', include_in_schema=False)
         def workbench_home():
             return RedirectResponse('/workbench/')

@@ -1,9 +1,8 @@
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
 import { api, type Project } from '../api';
+import { contextStorageKey } from '../browserStorage';
 import type { DomainId } from '../domains/domainRegistry';
-
-const STORAGE_KEY = 'stability-workbench:context:v1';
 
 export interface RecentProjectEntry {
   project: string;
@@ -31,7 +30,7 @@ interface PersistedState {
 
 function readPersisted(): PersistedState {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(contextStorageKey);
     if (!raw) return {};
     return JSON.parse(raw) as PersistedState;
   } catch {
@@ -69,7 +68,7 @@ export const useWorkbenchContextStore = defineStore('workbenchContext', () => {
         recentSheets: recentSheets.value.slice(0, 8),
         todoScopeMode: todoScopeMode.value,
       };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      localStorage.setItem(contextStorageKey, JSON.stringify(payload));
     } catch {
       // Ignore storage quota / privacy mode errors.
     }

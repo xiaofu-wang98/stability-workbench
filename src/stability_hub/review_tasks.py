@@ -1127,7 +1127,7 @@ def build_task_cards(conn, upload, preview, flight, sheets, tasks, *, index=None
                 manual_entry = {"type": "history", "label": "复核历史采用" if needs_approval else "查看历史冲突",
                                 "candidate_id": primary_cid}
             elif needs_advanced_tool:
-                manual_entry = {"type": "advanced_tool", "label": "在原表处理工具打开本项"}
+                manual_entry = {"type": "advanced_tool", "label": "请核对原件及表结构"}
             elif primary_cid and not quick_choices:
                 manual_entry = {"type": "drawer", "label": "单格抽屉修改", "candidate_id": primary_cid}
             elif "refresh" in task.actions:

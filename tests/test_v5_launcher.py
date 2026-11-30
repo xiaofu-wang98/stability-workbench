@@ -5,18 +5,17 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import pytest
-from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize('launcher',['start.py'])
-def test_launcher_allocates_real_isolated_port_and_identifies_preview(launcher):
-    home = ROOT/'outputs/v5-acceptance'/('launcher-'+uuid4().hex)
-    log = ROOT/'outputs/v5-acceptance'/('launcher-'+uuid4().hex+'.log')
-    log.parent.mkdir(parents=True,exist_ok=True)
+def test_launcher_allocates_isolated_port_and_serves_only_workbench(launcher, tmp_path):
+    home = tmp_path / 'data'
+    log = tmp_path / 'startup.log'
     env = {**os.environ,'PYTHONPATH':str(ROOT/'src'),'PYTHONIOENCODING':'utf-8'}
     with log.open('w',encoding='utf-8') as stream:
         process = subprocess.Popen([sys.executable,str(ROOT/launcher),'--home',str(home),'--port','0']+['--no-browser'],
@@ -43,12 +42,14 @@ def test_launcher_allocates_real_isolated_port_and_identifies_preview(launcher):
             from stability_hub import __version__
             assert health and health['delivery_state']=='release' and health['version']==__version__
             with opener.open(f'http://127.0.0.1:{port}/api/v1/projects',timeout=2) as response:
-                assert json.load(response) == [{'project': 'TEST', 'revision': 0, 'name': 'TEST', 'purpose': 'sandbox'}]
+                assert json.load(response) == []
             with opener.open(f'http://127.0.0.1:{port}/',timeout=2) as response:
                 assert response.url.endswith('/workbench/')
                 assert '<title>稳研工作台</title>' in response.read().decode('utf-8')
-            with opener.open(f'http://127.0.0.1:{port}/legacy',timeout=2) as response:
-                assert 'V5 worksheet commands' in response.read().decode('utf-8')
+            for retired in ('/legacy', '/app.html', '/assets/worksheet/editor.js'):
+                with pytest.raises(urllib.error.HTTPError) as error:
+                    opener.open(f'http://127.0.0.1:{port}{retired}', timeout=2)
+                assert error.value.code == 404
             assert (home/'history.sqlite').is_file()
         finally:
             process.terminate()

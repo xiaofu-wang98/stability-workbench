@@ -1,6 +1,4 @@
 """V4.2 configuration changes preserve facts, authorization and export provenance."""
-import json
-import sqlite3
 from uuid import uuid4
 
 import pytest
@@ -131,25 +129,11 @@ def test_configuration_change_invalidates_previous_confirmation(flow, xlsx, cont
         ResultVersions(flow).confirm(preview.preview_id, command(preview), actor=TECH)
     assert flow.results('PROJECT-P', actor=TECH).total == 0
 
-
-def test_v4_database_upgrade_backs_up_and_preserves_configuration(tmp_path, config):
-    from stability_hub import migrations
-    home = tmp_path / 'v4'
-    home.mkdir()
-    db = home / 'history.sqlite'
-    with sqlite3.connect(db) as conn:
-        for version in range(1, 5):
-            for sql in migrations.MIGRATIONS[version]:
-                conn.execute(sql)
-        conn.execute('INSERT INTO workflow_projects(project,config_json) VALUES (?,?)',
-                     (config.project, config.model_dump_json()))
-        conn.execute('PRAGMA user_version=4')
+def test_current_database_reopens_with_project_configuration(tmp_path, config):
+    home = tmp_path / 'current'
+    Workflow(Store(home)).configure(config)
     store = Store(home)
-    with store.connect() as conn:
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == migrations.CURRENT_VERSION
-        assert ProjectConfig.model_validate_json(conn.execute('SELECT startup_config_json FROM workflow_projects').fetchone()[0]) == config
-    backups = list((home / 'migration-backups').glob('*.sqlite'))
-    assert len(backups) == 1
-    with sqlite3.connect(backups[0]) as conn:
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == 4
-        assert json.loads(conn.execute('SELECT config_json FROM workflow_projects').fetchone()[0])['project'] == config.project
+    with store.read() as conn:
+        stored = conn.execute('SELECT startup_config_json FROM workflow_projects WHERE project=?',
+                              (config.project,)).fetchone()[0]
+        assert ProjectConfig.model_validate_json(stored) == config

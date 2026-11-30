@@ -8,6 +8,10 @@
   },
   "type": "module",
   "dependencies": {
+    "@univerjs/core": "1.4.0",
+    "@univerjs/preset-sheets-core": "1.4.0",
+    "@univerjs/presets": "1.4.0",
+    "@univerjs/ui": "1.4.0",
     "chart.js": "4.5.1",
     "naive-ui": "2.43.2",
     "pinia": "3.0.4",

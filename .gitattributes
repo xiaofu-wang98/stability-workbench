@@ -8,3 +8,4 @@
 *.toml text eol=lf
 *.lock text eol=lf
 *.cmd text eol=crlf
+/build-info.json export-subst

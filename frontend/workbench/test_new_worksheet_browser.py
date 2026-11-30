@@ -412,6 +412,8 @@ def main():
                 (scan_dir / 'state').write_text('cancelled', encoding='ascii')
                 page.goto(url + '/workbench/#/scans')
                 page.get_by_role('button', name='standards.pdf').click()
+                expect(page.get_by_text('公司 OCR 识别服务尚未接入。', exact=False)).to_be_visible()
+                expect(page.get_by_role('button', name='开始识别')).to_have_count(0)
                 expect(page.get_by_role('status')).to_contain_text('已取消')
                 page.get_by_role('button', name='登记本页标准条款').click()
                 page.get_by_role('button', name='手动添加条款').click()

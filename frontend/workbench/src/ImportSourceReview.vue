@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { NAlert, NButton, NButtonGroup, NInput, NModal, NSelect, NTag, useMessage } from 'naive-ui';
 import { api } from './api';
+import { sourceReviewPrefix } from './browserStorage';
 import { cellAddress, sourceFieldLabels as fieldNames, type Revision } from './sourceReviewText';
 import type { SourceCandidate } from './CandidateSourceEditor.vue';
 
@@ -176,7 +177,7 @@ const summary = ref<Summary>();
 const total = ref(0);
 const taskCardsTotal = ref(0);
 const pageSize = 25;
-const positionKey = 'source-review:' + JSON.stringify([props.source, props.section]);
+const positionKey = sourceReviewPrefix + JSON.stringify([props.source, props.section]);
 const category = ref(props.focus ? '' : sessionStorage.getItem(positionKey + ':category') || '');
 const offset = ref(props.focus ? 0 : Number(sessionStorage.getItem(positionKey + ':offset')) || 0);
 const batchMembers = ref<Record<string, string[]>>({});
@@ -768,9 +769,7 @@ function confirmUndo() {
             <NButton v-if="card.needs_history_review" size="tiny" secondary type="warning" @click="emit('history', card.primary_candidate_id || '', card.needs_approval || false)">
               {{ card.needs_approval ? '复核历史采用' : '查看历史冲突' }}
             </NButton>
-            <a v-if="card.needs_advanced_tool" class="advanced-tool-link" :href="'/legacy?view=ledger&project=' + encodeURIComponent(props.project) + '&upload=' + encodeURIComponent(props.source) + '&sheet=' + encodeURIComponent(props.section) + '&task=' + encodeURIComponent(card.task_id)">
-              在原表处理工具打开本项
-            </a>
+            <NTag v-if="card.needs_advanced_tool" size="small" type="warning">请核对原件及表结构</NTag>
             <NButton v-if="card.primary_candidate_id" size="tiny" secondary text @click="emit('edit', card.primary_candidate_id)">
               单格抽屉修改
             </NButton>
@@ -1075,15 +1074,6 @@ function confirmUndo() {
   border-radius: var(--radius-sm);
   font-size: 12.5px;
 }
-.advanced-tool-link {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--brand);
-  padding: 2px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--brand-soft);
-}
-.advanced-tool-link:hover { text-decoration: underline; }
 .card-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--text-primary); }
 
 .card-body { display: flex; flex-direction: column; gap: 12px; }

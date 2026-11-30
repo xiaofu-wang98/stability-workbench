@@ -148,27 +148,6 @@ def historical_items(records):
     return items
 
 
-def backfill_worksheet_positions(conn):
-    """Link existing slots only when the saved plan reproduces the same slot ID."""
-    sheets = conn.execute("""SELECT w.*,p.plan_json FROM business_worksheets w
-                             JOIN business_worksheet_plans p ON p.sheet_id=w.id AND p.version=w.plan_version""")
-    for sheet in sheets:
-        identity = StudyIdentity.model_validate_json(sheet["identity_json"])
-        plan = json.loads(sheet["plan_json"])
-        for row in plan["rows"]:
-            for point in plan["points"]:
-                slot_id = BusinessWorksheets._key(sheet, identity, row, point).slot_id
-                registered = conn.execute("SELECT sheet_id FROM business_worksheet_slots WHERE slot_id=?",
-                                          (slot_id,)).fetchone()
-                position = (sheet["id"], row["id"], point["id"], slot_id)
-                if (registered and registered["sheet_id"] == sheet["id"]
-                        and not conn.execute("SELECT 1 FROM worksheet_result_positions WHERE slot_id=?", (slot_id,)).fetchone()):
-                    conn.execute("INSERT INTO worksheet_result_positions VALUES (?,?,?,?)", position)
-                else:
-                    conn.execute("INSERT INTO worksheet_position_conflicts VALUES (?,?,?,?,?)",
-                                 (*position, registered["sheet_id"] if registered else None))
-
-
 class StudyIdentity(Model):
     sample_id: Text | None = None
     sample_type: Literal["DS", "DP", "placebo"]

@@ -3,7 +3,7 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-from .migrations import migrate
+from .migrations import initialize_database, validate_existing_database
 
 
 class SnapshotConnection(sqlite3.Connection):
@@ -24,14 +24,14 @@ class SnapshotConnection(sqlite3.Connection):
 class Store:
     def __init__(self, home: Path):
         self.home = home.resolve()
-        self.home.mkdir(parents=True, exist_ok=True)
-        (self.home / "sources").mkdir(exist_ok=True)
         self.db = self.home / "history.sqlite"
+        validate_existing_database(self.db)
+        self.home.mkdir(parents=True, exist_ok=True)
         with self.connect() as conn:
+            initialize_database(conn)
+            # Retain SQLite's default synchronous=FULL for committed audit records.
             conn.execute("PRAGMA journal_mode=WAL")
-            # Durability is a compliance invariant: keep SQLite's default
-            # synchronous=FULL. Never trade committed audit records for speed.
-            migrate(conn, self.db)
+        (self.home / "sources").mkdir(exist_ok=True)
 
     @contextmanager
     def read(self):

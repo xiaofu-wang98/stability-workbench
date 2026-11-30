@@ -1,6 +1,7 @@
 import { ref } from 'vue';
 import type { RouteLocationRaw } from 'vue-router';
 import { api } from '../api';
+import { worksheetDraftPrefix } from '../browserStorage';
 
 export type TodoCategory =
   | 'local_recovery'
@@ -42,8 +43,8 @@ function readLocalWorksheetRecoveries(): TodoItem[] {
   try {
     for (let i = 0; i < sessionStorage.length; i++) {
       const key = sessionStorage.key(i);
-      if (!key || !key.startsWith('stability:worksheet:')) continue;
-      const sheetId = key.slice('stability:worksheet:'.length);
+      if (!key || !key.startsWith(worksheetDraftPrefix)) continue;
+      const sheetId = key.slice(worksheetDraftPrefix.length);
       const raw = sessionStorage.getItem(key);
       if (!raw || !sheetId) continue;
       const parsed = JSON.parse(raw) as { snapshot?: { rows?: string[][] } };
@@ -89,7 +90,9 @@ export function useTodoAggregator() {
       // L1: Global O(1) endpoints
       const [planDrafts, scans, deliveries] = await Promise.all([
         api<PlanDraft[]>('/plan-drafts', init).catch(() => [] as PlanDraft[]),
-        api<ScanSummary[]>('/pdf-ocr', init).catch(() => [] as ScanSummary[]),
+        api<{ recognition_available: boolean }>('/pdf-ocr/capabilities', init)
+          .then(capabilities => capabilities.recognition_available ? api<ScanSummary[]>('/pdf-ocr', init) : [])
+          .catch(() => [] as ScanSummary[]),
         api<RecentDeliveryItem[]>('/deliveries?limit=6', init).catch(() => [] as RecentDeliveryItem[]),
       ]);
       if (controller.signal.aborted) return;

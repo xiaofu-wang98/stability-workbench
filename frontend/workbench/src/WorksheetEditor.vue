@@ -8,14 +8,12 @@ import WorksheetRelease from './WorksheetRelease.vue';
 import WorksheetProtocol from './WorksheetProtocol.vue';
 import WorksheetEvents from './WorksheetEvents.vue';
 import WorksheetHeaderSources from './WorksheetHeaderSources.vue';
+import type { Editor, Range, Snapshot } from './worksheet/mountWorksheet.js';
+import { worksheetDraftPrefix } from './browserStorage';
 
 const props = defineProps<{ sheet: Worksheet }>();
 const emit = defineEmits<{ saved: [Worksheet]; editing: [boolean]; 'results-saved': [number] }>();
-type Snapshot = { rows: string[][]; layout: Worksheet['layout'] };
 type Recovery = { selection: string; snapshot: Snapshot; reason: string };
-type Range = { startRow: number; endRow: number; startColumn: number; endColumn: number };
-type Editor = { snapshot(): Snapshot; selection(): Range | undefined; setEditable(value: boolean): void;
-  finishEditing(): Promise<void>; mergeTitle(merge: boolean): void; dispose(): void };
 type Change = { row_id: string; point_id: string; value: string; intent: 'initial' | 'correction'; expected_version_id: string | null };
 
 const grid = ref<HTMLDivElement>();
@@ -61,8 +59,7 @@ let token = '';
 let timer: ReturnType<typeof setInterval> | undefined;
 let disposed = false;
 let retry: { signature: string; key: string } | undefined;
-let styles: HTMLLinkElement | undefined;
-const recoveryKey = 'stability:worksheet:' + props.sheet.id;
+const recoveryKey = worksheetDraftPrefix + props.sheet.id;
 function readRecovery(): Recovery | undefined {
   try {
     const raw = sessionStorage.getItem(recoveryKey);
@@ -117,24 +114,8 @@ async function renew() {
 
 async function mount(restore = false) {
   const latest = await api<Worksheet>(path());
-  const url = '/assets/worksheet/editor.js';
   if (disposed) return;
-  if (!styles) {
-    const link = document.createElement('link');
-    link.rel = 'stylesheet';
-    link.href = '/assets/worksheet/editor.css';
-    styles = link;
-    await new Promise<void>((resolve, reject) => {
-      link.onload = () => resolve();
-      link.onerror = () => {
-        link.remove();
-        styles = undefined;
-        reject(new Error('编辑器样式未能加载，请检查组件构建。'));
-      };
-      document.head.append(link);
-    });
-  }
-  const { mountWorksheet } = await import(/* @vite-ignore */ url);
+  const { mountWorksheet } = await import('./worksheet/mountWorksheet.js');
   if (disposed) return;
   current = latest;
   editing.value = true;
@@ -592,7 +573,6 @@ onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', beforeUnload);
   window.removeEventListener('pagehide', onPageHide);
   editor?.dispose();
-  styles?.remove();
   void release();
 });
 

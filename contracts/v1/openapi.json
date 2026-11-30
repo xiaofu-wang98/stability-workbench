@@ -5499,6 +5499,22 @@
         }
       }
     },
+    "/api/v1/pdf-ocr/capabilities": {
+      "get": {
+        "summary": "Scan Capabilities",
+        "operationId": "scan_capabilities_api_v1_pdf_ocr_capabilities_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/pdf-ocr/{identifier}": {
       "get": {
         "summary": "Read Ocr",

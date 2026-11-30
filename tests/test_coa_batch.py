@@ -42,8 +42,11 @@ def make_study(client, sample, items, standards=None, *, study="long_term"):
 
 def test_project_sample_directory_and_study_grouping(tmp_path, config):
     store = Store(tmp_path)
-    app = create_app(store, [config, ProjectConfig(project="OTHER")], actor_for_role("owner", "Owner", Role.ADMIN),
+    app = create_app(store, [config, ProjectConfig(project="OTHER"), ProjectConfig(project="TEST")],
+                     actor_for_role("owner", "Owner", Role.ADMIN),
                      api_token="isolated-test-token")
+    with store.connect() as conn:
+        conn.execute("UPDATE workflow_projects SET purpose='sandbox' WHERE project='TEST'")
     with TestClient(app, headers={"Authorization": "Bearer isolated-test-token"}) as client:
         project = config.project
         base = f"/api/v1/projects/{project}"

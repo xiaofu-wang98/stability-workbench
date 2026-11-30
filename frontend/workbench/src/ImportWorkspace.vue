@@ -586,7 +586,7 @@ function uploadScanFile(selected?: File) {
     const { id } = await api<{ id: string }>('/pdf-ocr', { method: 'POST', body: form });
     uploadedScan.value = { id, filename: selected.name };
     scanList.value = await api('/pdf-ocr');
-    status.value = `扫描件「${selected.name}」已归档，可立即进入 OCR 识别与条款登记。`;
+    status.value = `扫描件「${selected.name}」已归档，可核对原件并登记条款。`;
     try { message.success(status.value); } catch {}
   });
 }
@@ -625,7 +625,7 @@ const scanNextSteps = computed<NextStepAction[]>(() => {
   if (!uploadedScan.value) return [];
   return [
     {
-      label: '1. 进入 OCR 识别与条款登记',
+      label: '1. 核对原件并登记条款',
       primary: true,
       to: { path: '/scans', query: { scan: uploadedScan.value.id } },
     },
@@ -1542,7 +1542,7 @@ function confirmSyncMaterialStages() {
       <section v-else-if="intakeMode === 'scan_pdf'" class="panel import-panel upload-panel">
         <div class="upload-panel-head">
           <div>
-            <h2>上传扫描件 PDF（OCR 识别与条款登记）</h2>
+            <h2>上传扫描件 PDF</h2>
             <p class="upload-sub">归档扫描版质量标准或附件 PDF，进入原件对照工作区执行识别并登记标准条款。</p>
           </div>
         </div>
@@ -1563,14 +1563,14 @@ function confirmSyncMaterialStages() {
             <label>选择扫描件 PDF（.pdf）
               <input type="file" accept=".pdf,application/pdf" :disabled="busy" @change="onScanInputChange">
             </label>
-            <span class="drop-tip">支持将 PDF 原件拖入此处，归档后一键启动 OCR 识别</span>
+            <span class="drop-tip">可将 PDF 原件拖入此处归档</span>
           </div>
         </div>
 
         <ActionNextStepBanner
           v-if="uploadedScan"
           :title="'扫描件已归档 · ' + uploadedScan.filename"
-          summary="原件已安全保存。请进入扫描工作区启动 OCR 识别并对照 PDF 登记标准条款。"
+          summary="原件已保存。请进入扫描工作区，对照 PDF 登记标准条款。"
           :steps="scanNextSteps"
         />
       </section>

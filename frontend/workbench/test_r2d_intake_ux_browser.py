@@ -28,23 +28,15 @@ from stability_hub.storage import Store
 ROOT = Path(__file__).resolve().parents[2]
 EXPECTED_SHA256 = "bf07cbcde18b792e7dc3ac0a62c8bf4f2013405ad37de39f56eeed03b203bc44"
 
-env_path = os.environ.get("IP281_XLSX_PATH")
-desktop_path = Path(r"C:\Users\xiaofu.wang\Desktop\Evals\稳定性\IP281稳定性试验数据-常熟.xlsx")
-repo_path = ROOT / "outputs/acceptance/20261117-ip281-header-retest/sources/IP281稳定性试验数据-常熟.xlsx"
-
-if env_path and Path(env_path).exists():
-    REAL_IP281_PATH = Path(env_path)
-elif desktop_path.exists():
-    REAL_IP281_PATH = desktop_path
-else:
-    REAL_IP281_PATH = repo_path
-
-
 def main():
+    env_path = os.environ.get("IP281_XLSX_PATH")
+    if not env_path:
+        raise SystemExit('Set IP281_XLSX_PATH to the approved fixture for this optional real-file regression.')
+    real_ip281_path = Path(env_path)
     print("=== Stage R2-D-fix 稳定性汇总表入库全流程交互重构验收测试（真实 IP281）===")
-    print(f"  测试原件路径: {REAL_IP281_PATH}")
-    assert REAL_IP281_PATH.exists(), f"Real IP281 file not found at {REAL_IP281_PATH}"
-    actual_sha = hashlib.sha256(REAL_IP281_PATH.read_bytes()).hexdigest()
+    print(f"  测试原件路径: {real_ip281_path}")
+    assert real_ip281_path.is_file(), f"Real IP281 file not found at {real_ip281_path}"
+    actual_sha = hashlib.sha256(real_ip281_path.read_bytes()).hexdigest()
     assert actual_sha == EXPECTED_SHA256, f"SHA256 mismatch! Expected {EXPECTED_SHA256}, got {actual_sha}"
     print(f"  [PASS] 真实 IP281 原件 SHA256 校验通过: {actual_sha}")
 
@@ -81,7 +73,7 @@ def main():
                 # 2. 导入真实 IP281 原件并验证 8 张 Sheet 状态
                 print("\n[Step 2] 导入真实 IP281 原件并验证 8 张 Sheet 状态...")
                 page.goto(url + '/workbench/#/import?project=IP281')
-                page.locator('input[accept=".xlsx,.docx"]').set_input_files(REAL_IP281_PATH)
+                page.locator('input[accept=".xlsx,.docx"]').set_input_files(real_ip281_path)
                 page.get_by_label("文件用途").select_option("stability_source")
                 page.get_by_role('button', name='解析并核对', exact=True).click()
 
@@ -377,16 +369,14 @@ def main():
                     assert '{"' not in t and '"deleted_word"' not in t, f"Raw JSON found in card title: {t}"
                 print("  [PASS] 整格划除与“删”字格文案准确，无“True”/“整格文本”/误导文案及裸露 JSON")
 
-                # 来源区域断言：点击「来源区域」分类，展示区域核对确认按钮与 #/legacy 兜底链接
+                # 来源区域仍可按现行规则确认辅助用途，也明确显示未解决的核对任务。
                 cat_bar.get_by_role('button', name=re.compile(r'来源区域')).click()
                 region_card = page.locator('.task-card').first
                 expect(region_card).to_be_visible()
                 expect(region_card.get_by_role('button', name='确认辅助用途（不入库）')).to_be_visible()
-                legacy_link = region_card.locator('a.advanced-tool-link')
-                expect(legacy_link).to_be_visible()
-                legacy_href = legacy_link.get_attribute('href') or ''
-                assert legacy_href.startswith('/legacy?view=ledger') and '#/legacy' not in legacy_href, f"Invalid legacy link: {legacy_href}"
-                print("  [PASS] 来源区域分类展示「确认辅助用途（不入库）」按钮与 /legacy 根路径兜底链接")
+                expect(region_card.get_by_text('请核对原件及表结构')).to_be_visible()
+                expect(page.locator('a[href^="/legacy"]')).to_have_count(0)
+                print("  [PASS] 来源区域展示辅助用途操作和原件核对状态")
                 cat_bar.get_by_role('button', name='全部').click()
 
                 # 8. 底部表格联动（查看关联任务 / 预览不采用 / 去核对修改）与修改抽屉深度断言及脏状态保护

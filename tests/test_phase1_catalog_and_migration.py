@@ -4,7 +4,7 @@ from io import BytesIO
 from docx import Document
 from starlette.testclient import TestClient
 
-from stability_hub.migrations import MIGRATIONS, CURRENT_VERSION
+from stability_hub.migrations import CURRENT_VERSION
 from stability_hub.assay_catalog import compute_norm_signature
 from stability_hub.specification_preview import component_suggestion
 from stability_hub.storage import Store
@@ -14,15 +14,10 @@ from stability_hub.permissions import Role, actor_for_role
 ACTOR = actor_for_role('tester', 'tech', Role.TECHNICIAN)
 
 
-def test_migration_17_schema(tmp_path):
-    assert CURRENT_VERSION >= 17
-    assert 17 in MIGRATIONS
-
-    # Test migration execution via SQLiteStore
-    db_path = tmp_path / "test_mig.db"
-    store = Store(tmp_path / "store_mig")
+def test_current_assay_and_release_schema(tmp_path):
+    store = Store(tmp_path / "store")
     with store.read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] >= 17
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_VERSION
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(assay_components)")]
         assert "unit" in cols
         assert "result_type" in cols
