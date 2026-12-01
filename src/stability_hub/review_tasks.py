@@ -789,7 +789,10 @@ _COMMENT_HIGH_RISK_PATTERNS = (
     (re.compile(r"样品量不够|复测|(?<![A-Za-z])N/A(?![A-Za-z])", re.I), "含复测/N/A 变更"),
 )
 
-_REGION_OOS_PATTERN = re.compile(r"(?<![A-Za-z])(?:OOS|OOE)(?![A-Za-z])|无效|作废|偏差|未通过|系统适用性|复测|调查", re.I)
+_REGION_EVENT_PATTERN = re.compile(
+    r"(?<![A-Za-z])(?:OOS|OOE|OOT)(?![A-Za-z])|(?<![A-Za-z])(?:AR|AE)\s*[-–—‑]\s*[A-Za-z0-9]"
+    r"|无效|作废|偏差|未通过|系统适用性|复测|调查", re.I
+)
 
 _SINGLE_REVISION_PATTERN = re.compile(
     r"(?:由|将)?\s*([＜<>≤≥]?\s*\d+(?:\.\d+)?(?:\s*[%％a-zA-Z/]+)?)\s*(?:修改|改)[为成完]\s*([＜<>≤≥]?\s*\d+(?:\.\d+)?(?:\s*[%％a-zA-Z/]+)?)"
@@ -857,6 +860,19 @@ def _extract_ambiguity_options(text: str) -> list[str]:
     return []
 
 
+def region_source_text(coords, cells_snapshot) -> str:
+    snippets = []
+    for coord in coords:
+        for value in cells_snapshot.get(coord, ()):
+            if value:
+                snippets.append(" ".join(value.split()))
+    return " / ".join(dict.fromkeys(piece for piece in snippets if piece))
+
+
+def contains_region_event(text: str) -> bool:
+    return bool(_REGION_EVENT_PATTERN.search(text))
+
+
 def _describe_region_task(task, cells_snapshot: dict, chart_counter: list[int]) -> tuple[str, str, bool, str]:
     """Return (title, detail_text, is_high_risk, risk_tag) for a region review task."""
     coords = [str(c) for m in task.members for c in (m.get("coordinates") or ())]
@@ -870,18 +886,13 @@ def _describe_region_task(task, cells_snapshot: dict, chart_counter: list[int]) 
 
     if coords:
         range_lbl = f"{coords[0]}–{coords[-1]}" if len(coords) > 1 else coords[0]
-        snippets = []
-        for coord in coords:
-            txt, cmt = cells_snapshot.get(coord, ("", ""))
-            piece = " ".join((txt or cmt or "").split())
-            if piece:
-                snippets.append(piece)
-        joined = " / ".join(dict.fromkeys(snippets))
+        joined = region_source_text(coords, cells_snapshot)
         short_preview = (joined[:26] + "…") if len(joined) > 26 else joined
-        if joined and _REGION_OOS_PATTERN.search(joined):
+        if contains_region_event(joined):
             title = f"表外关键说明 · {range_lbl}（{short_preview}）"
-            detail = f"表外区域 {range_lbl} 含关键异常/OOS说明：「{joined[:180]}」。请核对对应检测结果后再决定归类。"
-            return title, detail, True, "含 OOS/无效说明"
+            detail = (f"表外区域 {range_lbl} 含异常说明：「{joined[:180]}」。"
+                      "只含说明的区域可保留原文。需要更正检测结果时，请另行核对相应结果格。")
+            return title, detail, True, "含 OOS/AR/AE 等异常说明"
         title = f"表外区域 · {range_lbl}（{short_preview or '空白/辅助区'}）"
         detail = (
             f"表外非结果区域 {range_lbl}（内容摘要：{joined[:120]}），确认不含漏采检测结果后可一键归为辅助用途不入库。"
@@ -1092,9 +1103,12 @@ def build_task_cards(conn, upload, preview, flight, sheets, tasks, *, index=None
             quick_choices.append({"label": "确认合并排版", "fields": {}, "operation": "keep_single",
                                   "default_reason": "核对合并排版确认有效，保留记录"})
         if task.code == "region" and "classify" in task.actions and proposal.get("operation") == "classify":
-            quick_choices.append({"label": "确认辅助用途（不入库）", "fields": {}, "operation": "classify",
-                                  "role": proposal.get("role", "auxiliary"),
-                                  "default_reason": "核对确认为辅助用途区域，不入库"})
+            if is_high_risk_region:
+                quick_choices.append({"label": "保留为异常说明", "fields": {}, "operation": "classify", "role": "note"})
+            else:
+                quick_choices.append({"label": "确认辅助用途（不入库）", "fields": {}, "operation": "classify",
+                                      "role": proposal.get("role", "auxiliary"),
+                                      "default_reason": "核对确认为辅助用途区域，不入库"})
         if "manual" in task.actions and guidance:
             for opt in guidance.get("name_options") or ():
                 value = opt.get("value") if isinstance(opt, dict) else opt
@@ -1272,7 +1286,7 @@ def build_action_groups(tasks, physical_sheets, section, preview, *, task_cards=
         groups.append(ActionGroup(
             group_id=f"ag_reg_{section}",
             title=f"表外图表与普通辅助区 {len(reg_tasks)} 处（一键归为 auxiliary）",
-            reason="核对预览中全部图表/辅助区摘要后，一键归类为 auxiliary（不入库）；含 OOS/无效说明的表底备注已单独保留在高风险区",
+            reason="核对预览中的图表和辅助区后，按辅助用途留存。异常说明需逐项核对。",
             scope=TaskBatchScope(section=section, task_ids=tuple(t.id for t in reg_tasks), operation='classify', role=reg_tasks[0].proposal.get('role', 'auxiliary')),
             decision_count=len(reg_tasks),
             affected_result_count=0,

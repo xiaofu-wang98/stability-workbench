@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+from io import BytesIO
 from pathlib import Path
 
 from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from fastapi.testclient import TestClient
+from openpyxl import load_workbook
 
 from stability_hub.api import create_app
 from stability_hub.models import ProjectConfig
@@ -57,7 +59,7 @@ def _add_custom_row(table, cells: list[tuple[str, int, str | None]]) -> None:
     table._tbl.append(tr)
 
 
-def _build_ip294_word_coa(path: Path) -> Path:
+def _build_ip294_word_coa(path: Path, *, standard_suffix="001", color="BR-0.5") -> Path:
     """Create a realistic 12-column merged controlled Word CoA + Table 2 变更历史."""
     doc = Document()
     doc.add_paragraph("IP294原液放行检验报告")
@@ -69,7 +71,7 @@ def _build_ip294_word_coa(path: Path) -> Path:
     _add_custom_row(tbl1, [("浓度范围", 2, None), ("目标蛋白浓度：1.00 mg/mL", 4, None), ("类别", 2, None), ("原液", 4, None)])
     _add_custom_row(tbl1, [("生产日期", 2, None), ("2026.10.13", 4, None), ("有效期至", 2, None), ("暂定2029.10.12", 4, None)])
     _add_custom_row(tbl1, [("贮存条件", 2, None), ("≤–35℃", 10, None)])
-    _add_custom_row(tbl1, [("检验依据", 2, None), ("《IP294原液质量标准（中国）》（STP(C)-QC-IP294-2-001）", 10, None)])
+    _add_custom_row(tbl1, [("检验依据", 2, None), (f"《IP294原液质量标准》（STP(C)-QC-IP294-2-{standard_suffix}）", 10, None)])
     # Row 6: result header
     _add_custom_row(tbl1, [("检验项目（方法）", 5, None), ("质量标准", 3, None), ("检测结果", 3, None), ("结果判定", 1, None)])
 
@@ -103,7 +105,7 @@ def _build_ip294_word_coa(path: Path) -> Path:
         [("", 1, "cont"), ("", 4, "cont"), ("霉菌和酵母菌总数≤ 1 cfu/10mL", 3, None), ("霉菌和酵母菌总数< 1 cfu/10mL", 3, None), ("合格", 1, None)],
         # 其它检定 (5)
         [("其它检定", 1, "restart"), ("外观（目视法）", 4, None), ("应为澄明液体", 3, None), ("澄明液体", 3, None), ("合格", 1, None)],
-        [("", 1, "cont"), ("颜色（色差计法）", 4, None), ("不深于5号标准比色液（参考中国药典）", 3, None), ("BR-0.5", 3, None), ("合格", 1, None)],
+        [("", 1, "cont"), ("颜色（色差计法）", 4, None), ("不深于5号标准比色液（参考中国药典）", 3, None), (color, 3, None), ("合格", 1, None)],
         [("", 1, "cont"), ("澄清度（浊度计法）", 4, None), ("≤ 30.0 NTU", 3, None), ("0.7 NTU", 3, None), ("合格", 1, None)],
         [("", 1, "cont"), ("pH（pH值测定法）", 4, None), ("4.7~5.7", 3, None), ("5.3", 3, None), ("合格", 1, None)],
         [("", 1, "cont"), ("渗透压摩尔浓度（冰点下降法）", 4, None), ("260 - 360 mOsmol/kg", 3, None), ("288 mOsmol/kg", 3, None), ("合格", 1, None)],
@@ -250,3 +252,86 @@ def test_word_coa_end_to_end_import_confirm_and_formal_export(tmp_path):
         dl = client.get(payload["download_url"])
         assert dl.status_code == 200
         assert len(dl.content) > 1000
+
+
+def test_formal_coa_requires_one_source_and_exports_only_its_results(tmp_path):
+    store = Store(tmp_path / "hub")
+    actor = actor_for_role("tester", "测试员", Role.ADMIN)
+    client = TestClient(create_app(store, [ProjectConfig(project="294", name="IP294", items=())], actor))
+    project_url = "/api/v1/projects/294"
+    batch = "IP294DSC20260902"
+    cases = (("001", "中国", "TEST-COLOR-A"), ("002", "美国", "TEST-COLOR-B"))
+    for suffix, market, color in cases:
+        path = _build_ip294_word_coa(tmp_path / f"{batch}_{market}.docx", standard_suffix=suffix, color=color)
+        uploaded = client.post(
+            f"{project_url}/previews", headers={"Idempotency-Key": f"upload-{suffix}"},
+            files={"file": (path.name, path.read_bytes())}, data={"context": '{"role":"release_coa"}'},
+        )
+        assert uploaded.status_code == 200, uploaded.text
+        preview = uploaded.json()
+        assert len(preview["candidates"]) == 26
+        assert all(c["status"] == "new" for c in preview["candidates"])
+        confirmed = client.post(
+            f"/api/v1/previews/{preview['preview_id']}/confirm",
+            json={
+                "base_revision": preview["base_revision"], "idempotency_key": f"confirm-{suffix}",
+                "items": [
+                    {"candidate_id": c["id"], "candidate_revision": c["candidate_revision"],
+                     "detection_id": c["detection_id"], "identity_confirmed": True,
+                     "intent": "initial", "reason": "放行检验报告核对入库"}
+                    for c in preview["candidates"]
+                ],
+            },
+        )
+        assert confirmed.status_code == 200, confirmed.text
+
+    catalog = client.get(f"{project_url}/delivery-catalog").json()["batches"][0]
+    choices = {scope["standard"]: scope for scope in catalog["formal_coa_sources"]}
+    assert len(choices) == 2
+    endpoint = f"{project_url}/deliveries/coa"
+    ambiguous = client.post(endpoint, json={"batch": batch})
+    assert ambiguous.status_code == 409 and "formal_coa_ambiguous" in ambiguous.text
+    stale = client.post(endpoint, json={"batch": batch, "formal_source_id": "release_stale"})
+    assert stale.status_code == 409 and "formal_coa_scope_missing" in stale.text
+    mismatched = client.post(endpoint, json={"batch": batch, "specification_id": "wrong-standard"})
+    assert mismatched.status_code == 409 and "formal_coa_scope_missing" in mismatched.text
+    with store.read() as conn:
+        assert conn.execute("SELECT count(*) FROM workflow_exports").fetchone()[0] == 0
+
+    names = set()
+    for suffix, market, color in cases:
+        standard = f"STP(C)-QC-IP294-2-{suffix}"
+        choice = choices[standard]
+        assert choice["item_count"] == 26
+        assert market in choice["source_filename"]
+        for fmt in ("xlsx", "docx"):
+            response = client.post(endpoint, json={"batch": batch, "format": fmt, "formal_source_id": choice["id"]})
+            assert response.status_code == 200, response.text
+            export = response.json()
+            assert export["item_count"] == 26
+            assert export["formal_source_id"] == choice["id"]
+            names.add(export["download_filename"])
+            content = BytesIO(client.get(export["download_url"]).content)
+            if fmt == "xlsx":
+                sheet = load_workbook(content, read_only=True).active
+                assert sheet["B5"].value == "2026-10-13"
+                assert standard in sheet["A2"].value and choice["source_filename"] in sheet["A2"].value
+                assert sheet.max_row == 33
+                values = [cells[0] for cells in sheet.iter_rows(min_row=8, min_col=5, max_col=5, values_only=True)]
+            else:
+                doc = Document(content)
+                assert doc.tables[0].cell(2, 1).text == "2026-10-13"
+                assert doc.tables[0].cell(3, 3).text == standard
+                assert any(choice["source_filename"] in p.text for p in doc.paragraphs)
+                assert len(doc.tables[1].rows) == 27
+                values = [row.cells[4].text for row in doc.tables[1].rows[1:]]
+            assert color in values
+            assert all(other_color not in values for _, _, other_color in cases if other_color != color)
+    assert len(names) == 4
+    with store.read() as conn:
+        snapshots = [json.loads(row[0]) for row in conn.execute("SELECT snapshot_json FROM workflow_exports")]
+    for snapshot in snapshots:
+        source = snapshot["formal_source"]
+        assert snapshot["reuse_params"]["formal_source_id"] == source["id"] == choices[source["standard"]]["id"]
+        assert len(source["document_hashes"]) == 1
+        assert len(source["result_version_ids"]) == 26

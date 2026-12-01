@@ -15,12 +15,12 @@ const message = useMessage();
 type DeliveryKind = 'coa' | 'controlled' | 'confirmation' | 'xlsx' | 'stability' | 'quick' | 'protocol' | 'summary' | 'docx';
 type DeliveryLanguage = 'bilingual' | 'zh' | 'en';
 
-type FormalCoaInfo = {
-  sample_id: string;
-  specification_id: string;
-  spec_filename: string;
-  version: number;
-  word_supported: boolean;
+type FormalCoaSource = {
+  id: string;
+  sample_id: string | null;
+  specification_id: string | null;
+  label: string;
+  item_count: number;
 };
 
 type CatalogBatch = {
@@ -31,8 +31,8 @@ type CatalogBatch = {
   batch_phase: string;
   presentation: string;
   sample_ids: string[];
-  formal_coas: FormalCoaInfo[];
-  release_result_count: number;
+  formal_coas: FormalCoaSource[];
+  formal_coa_sources: FormalCoaSource[];
   zero_m_result_count: number;
   zero_m_dates: string[];
   studies: string[];
@@ -121,7 +121,7 @@ const condition = ref('');
 // CoA delivery selections
 const coaSourceMode = ref<'formal_coa' | 'stability_0m_draft'>('formal_coa');
 const coaFormat = ref<'xlsx' | 'docx'>('xlsx');
-const coaSpecId = ref<string | null>(null);
+const coaSourceId = ref<string | null>(null);
 const coaDraftConfirmed = ref(false);
 
 // Controlled workbook filters & selection
@@ -523,6 +523,12 @@ function addReportBatch(batchNumber: string | null) {
 const selectedBatchMeta = computed(() =>
   (catalog.value?.batches || []).find(b => b.batch === batch.value) || null,
 );
+const formalCoaSources = computed(() => selectedBatchMeta.value?.formal_coa_sources || []);
+const selectedFormalSource = computed(() => {
+  const sources = formalCoaSources.value;
+  if (coaSourceId.value) return sources.find(source => source.id === coaSourceId.value);
+  return sources.length === 1 ? sources[0] : undefined;
+});
 
 const sampleTypeOptions = computed(() => {
   const labels: Record<string, string> = { DS: 'DS 原液', DP: 'DP 制剂', placebo: '安慰剂' };
@@ -899,13 +905,20 @@ watch(kind, (nextKind) => {
   scheduleLivePreview();
 });
 
+watch([project, batch], () => {
+  coaSourceId.value = null;
+  if (kind.value === 'coa') output.value = undefined;
+});
+
+watch(coaSourceId, () => {
+  if (kind.value === 'coa') output.value = undefined;
+});
+
 watch(selectedBatchMeta, (meta) => {
   coaDraftConfirmed.value = false;
-  coaSpecId.value = null;
   if (!meta) return;
   if (meta.has_formal_coa) {
     coaSourceMode.value = 'formal_coa';
-    if (meta.formal_coas.length) coaSpecId.value = meta.formal_coas[0].specification_id;
   } else if (meta.can_0m_draft) {
     coaSourceMode.value = 'stability_0m_draft';
   } else {
@@ -948,8 +961,8 @@ function clearControlledSheets() {
 const canGenerate = computed(() => {
   if (!project.value || busy.value || previewing.value) return false;
   if (kind.value === 'coa') {
-    if (!selectedBatchMeta.value) return false;
-    if (coaSourceMode.value === 'formal_coa') return selectedBatchMeta.value.has_formal_coa;
+    if (!selectedBatchMeta.value || loadingCatalog.value) return false;
+    if (coaSourceMode.value === 'formal_coa') return Boolean(selectedFormalSource.value);
     return selectedBatchMeta.value.can_0m_draft && coaDraftConfirmed.value;
   }
   if (kind.value === 'controlled') return controlledIds.value.length > 0 && Boolean(catalog.value);
@@ -983,8 +996,9 @@ async function generate() {
   output.value = undefined;
   try {
     if (kind.value === 'coa' && selectedBatchMeta.value) {
-      const formal = selectedBatchMeta.value.formal_coas.find(f => f.specification_id === coaSpecId.value)
-        || selectedBatchMeta.value.formal_coas[0];
+      const draft = coaSourceMode.value === 'stability_0m_draft';
+      const draftSample = selectedFormalSource.value?.sample_id || selectedBatchMeta.value.formal_coas[0]?.sample_id
+        || selectedBatchMeta.value.sample_ids[0] || null;
       const res = await api<ExportResult>('/projects/' + encodeURIComponent(project.value) + '/deliveries/coa', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -992,9 +1006,9 @@ async function generate() {
           batch: selectedBatchMeta.value.batch,
           source_mode: coaSourceMode.value,
           format: coaFormat.value,
-          sample_id: formal?.sample_id || selectedBatchMeta.value.sample_ids[0] || null,
-          specification_id: coaSpecId.value || formal?.specification_id || null,
-          confirm_draft_disclaimer: coaSourceMode.value === 'stability_0m_draft' ? coaDraftConfirmed.value : false,
+          ...(draft
+            ? { sample_id: draftSample, confirm_draft_disclaimer: coaDraftConfirmed.value }
+            : { formal_source_id: selectedFormalSource.value?.id }),
           language: language.value,
         }),
       });
@@ -1157,13 +1171,21 @@ async function applyReuseParams(params: Record<string, unknown>) {
     sheetId.value = String(params.sheet_id);
   }
   if (targetKind === 'coa') {
+    await nextTick();
     if (params.coa_source_mode === 'formal_coa' || params.coa_source_mode === 'stability_0m_draft') {
       coaSourceMode.value = params.coa_source_mode;
     }
     if (params.coa_format === 'xlsx' || params.coa_format === 'docx') {
       coaFormat.value = params.coa_format;
     }
-    if (params.specification_id) coaSpecId.value = String(params.specification_id);
+    const legacySources = params.specification_id ? formalCoaSources.value.filter(source =>
+      source.specification_id === params.specification_id && (!params.sample_id || source.sample_id === params.sample_id),
+    ) : [];
+    coaSourceId.value = params.formal_source_id ? String(params.formal_source_id)
+      : legacySources.length === 1 ? legacySources[0].id : params.specification_id ? String(params.specification_id) : null;
+    if (params.language === 'zh' || params.language === 'en' || params.language === 'bilingual') {
+      language.value = params.language;
+    }
   }
   window.scrollTo({ top: 0, behavior: 'smooth' });
   message.info('已按历史记录回填交付范围，核对无误后可直接用最新数据重新生成');
@@ -1286,7 +1308,7 @@ async function applyReuseParams(params: Record<string, unknown>) {
         <div class="coa-mode-picker">
           <NRadioGroup v-model:value="coaSourceMode" :disabled="busy">
             <NRadioButton value="formal_coa" :disabled="!selectedBatchMeta.has_formal_coa">
-              正式放行 CoA（{{ selectedBatchMeta.formal_coas.length ? selectedBatchMeta.formal_coas.length + ' 份已录标准' : selectedBatchMeta.release_result_count + ' 条放行结果' }}）
+              正式放行 CoA（{{ formalCoaSources.length }} 份依据）
             </NRadioButton>
             <NRadioButton value="stability_0m_draft" :disabled="!selectedBatchMeta.can_0m_draft">
               基于稳定性 0M 生成 CoA 草稿（{{ selectedBatchMeta.zero_m_result_count }} 项）
@@ -1294,12 +1316,16 @@ async function applyReuseParams(params: Record<string, unknown>) {
           </NRadioGroup>
         </div>
 
-        <label v-if="coaSourceMode === 'formal_coa' && selectedBatchMeta.formal_coas.length > 1" style="max-width: 420px;">
-          <span>选择绑定的质量标准</span>
+        <label v-if="coaSourceMode === 'formal_coa' && formalCoaSources.length && (formalCoaSources.length > 1 || !selectedFormalSource)" style="max-width: 680px;">
+          <span>选择正式 CoA 的放行依据</span>
           <NSelect
-            v-model:value="coaSpecId"
+            :value="selectedFormalSource?.id || null"
+            @update:value="coaSourceId = $event"
             size="small"
-            :options="selectedBatchMeta.formal_coas.map(c => ({ value: c.specification_id, label: `${c.spec_filename} (v${c.version})` }))"
+            aria-label="选择正式 CoA 的放行依据"
+            placeholder="请选择一份放行来源"
+            :disabled="busy || loadingCatalog"
+            :options="formalCoaSources.map(c => ({ value: c.id, label: c.label }))"
           />
         </label>
 
@@ -1866,8 +1892,10 @@ async function applyReuseParams(params: Record<string, unknown>) {
             <template v-if="selectedBatchMeta">
               <strong>{{ selectedBatchMeta.batch }}</strong> ·
               {{ coaSourceMode === 'formal_coa' ? '正式放行 CoA' : '草稿 CoA（数据源自稳定性 0M）' }} ·
-              格式 <strong>{{ coaFormat.toUpperCase() }}</strong> ·
-              共 {{ coaSourceMode === 'formal_coa' ? (selectedBatchMeta.formal_coas[0]?.version ? '已录标准条款' : selectedBatchMeta.release_result_count + ' 项') : selectedBatchMeta.zero_m_result_count + ' 项' }}
+              格式 <strong>{{ coaFormat.toUpperCase() }}</strong>
+              <template v-if="coaSourceMode === 'stability_0m_draft'"> · 共 {{ selectedBatchMeta.zero_m_result_count }} 项</template>
+              <template v-else-if="selectedFormalSource"> · 共 {{ selectedFormalSource.item_count }} 项 · {{ selectedFormalSource.label }}</template>
+              <template v-else-if="formalCoaSources.length"> · 请先选择一份放行依据</template>
             </template>
             <span v-else class="muted-text">请在上方选择批号。</span>
           </template>

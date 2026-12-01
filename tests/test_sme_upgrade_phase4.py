@@ -388,6 +388,11 @@ def test_coa_workbench_end_to_end_import_publish_and_export(tmp_path: Path):
     assert sheets[0]["manufacture_date"] == "2026-10-13"
     assert sheets[0]["published_release_count"] == len(imp_data["mapped_values"])
 
+    catalog = client.get("/api/v1/projects/IP294/delivery-catalog").json()
+    scopes = catalog["batches"][0]["formal_coa_sources"]
+    assert len(scopes) == 1
+    assert scopes[0]["specification_id"] == spec["id"]
+
     # Export formal CoA in English Word & verify formatted decimals & headers
     r_exp = client.post(
         "/api/v1/projects/IP294/deliveries/coa",
@@ -401,6 +406,7 @@ def test_coa_workbench_end_to_end_import_publish_and_export(tmp_path: Path):
         },
     )
     assert r_exp.status_code == 200, r_exp.text
+    assert r_exp.json()["formal_source_id"] == scopes[0]["id"]
     doc = Document(BytesIO(client.get(r_exp.json()["download_url"]).content))
     hdr_txt = "\n".join(c.text for s in doc.sections for t in s.header.tables for r in t.rows for c in r.cells)
     ftr_txt = "\n".join(p.text for s in doc.sections for p in s.footer.paragraphs)

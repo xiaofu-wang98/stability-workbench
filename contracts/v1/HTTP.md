@@ -26,3 +26,8 @@ POST .../v5/manual-sheet/undo：DraftCommand加edit_id，必须是没有后续�
 - `GET /api/v1/worksheets/{sheet_id}/header-metadata` 只读预览当前研究范围的冻结原件表头。`POST` 提交研究表头、编辑租约、revision、幂等键及依据。新增字段省略时保留旧值，显式空字符串可清空。有效变更增加计划版本并记录变更前后值。产品正式名称、设备、方案编号、交付规格、开展地点与存放位置保存在计划版本中，不改变研究身份。
 - `POST /api/v1/projects/{project}/controlled-workbook` 使用项目 revision 与所选研究表 ID 冻结并生成可下载的受控汇总 Excel。
 - `GET/POST /api/v1/projects/{project}/current-specifications` 查询或明确设置已确认的当前适用标准。采用值可携带 `standard_assessment` 供网页提示。
+
+## 正式 CoA 交付
+
+- `GET /api/v1/projects/{project}/delivery-catalog` 在每批的 `formal_coa_sources` 返回放行依据、来源标签和结果条数。
+- `POST /api/v1/projects/{project}/deliveries/coa` 在正式模式下接收批号和所选的 `formal_source_id`。单一依据时可省略该 ID。原有的样品与标准 ID 仍可定位工作台版本。多个依据未选返回 409 `formal_coa_ambiguous`，依据失效或与批号、样品或标准不匹配返回 409 `formal_coa_scope_missing`。

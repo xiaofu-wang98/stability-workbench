@@ -1,7 +1,10 @@
 from io import BytesIO
+
+from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from openpyxl.chart import BarChart, Reference
 
+from stability_hub.api import create_app
 from stability_hub.models import ImportContext, ProjectConfig
 from stability_hub.storage import Store
 from stability_hub.workflow import Workflow
@@ -113,3 +116,53 @@ def test_chart_referenced_results_remain_results(tmp_path):
     # Real results must remain candidates
     assert len(p.candidates) == 2
     assert all(c.status != 'empty' for c in p.candidates)
+
+
+def test_linked_ar_region_requires_individual_review_and_preserves_original(tmp_path):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = '长期'
+    sheet.append(['检测项目', '质量标准', '考察时间（月）'])
+    sheet.merge_cells('C1:D1')
+    sheet.append([None, None, 0, 3])
+    sheet.append(['pH', '6.0–7.0', 6.4, 6.5])
+    sheet['D9'] = '18M 大片段缺失发 AR-C-EXAMPLE-001'
+    data = BytesIO()
+    book.save(data)
+    store = Store(tmp_path / 'store')
+    flow = Workflow(store)
+    config = ProjectConfig(project='P1')
+    flow.configure(config)
+    context = ImportContext(defaults={'sample_type': 'DP', 'batch': 'B1', 'presentation': 'pen',
+                                      'study': 'long_term', 'study_id': 'P1-LT', 'condition': '5℃'})
+    upload = flow.upload('P1', 'review.xlsx', data.getvalue(), context, 'upload', actor=TECH)
+    path = '/api/v1/previews/' + upload.preview_id
+    with TestClient(create_app(store, [], TECH)) as client:
+        received = client.post(path + '/receive', json={
+            'base_revision': upload.base_revision, 'idempotency_key': 'receive',
+            'candidate_ids': [c.id for c in upload.candidates], 'defer_confirmation': True,
+        })
+        assert received.is_success, received.text
+        actions = client.get(path + '/v5/review-actions', params={'section': sheet.title}).json()
+        task = next(c for c in actions['task_cards'] if c['code'] == 'region'
+                    and any(cell['coordinate'] == 'D9' for cell in c['source_cells']))
+        assert task['risk_level'] == 'high'
+        assert [choice['role'] for choice in task['quick_choices']] == ['note']
+        assert all(task['task_id'] not in group['scope']['task_ids'] for group in actions['groups'])
+        scope = {'section': sheet.title, 'task_ids': [task['task_id']], 'operation': 'classify', 'role': 'note'}
+        wrong_role = client.post(path + '/v5/tasks/preview', json={**scope, 'role': 'auxiliary'})
+        assert wrong_role.status_code == 422
+        assert wrong_role.json()['code'] == 'region_event_review_required'
+        preview = client.post(path + '/v5/tasks/preview', json=scope)
+        assert preview.is_success, preview.text
+        pending = preview.json()
+        decision = client.post(path + '/v5/tasks/apply', json={
+            'scope': scope, 'base_revision': pending['base_revision'], 'fingerprint': pending['fingerprint'],
+            'reason': '按原文保留异常说明，检测结果独立核对', 'idempotency_key': 'keep-region-note',
+        })
+        assert decision.is_success, decision.text
+        view = client.get(path + '/v5/sheets').json()
+        region = next(r for s in view for r in s['regions'] if 'D9' in r['coordinates'])
+        assert region['role'] == 'note'
+        assert client.get(path + '/file').content == data.getvalue()
+        assert client.get('/api/v1/projects/P1/result-cells').json()['total'] == 0

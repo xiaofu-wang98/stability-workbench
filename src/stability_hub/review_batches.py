@@ -5,7 +5,7 @@ from collections import Counter
 
 from .models import digest
 from .permissions import Capability, require
-from .review_tasks import current_review
+from .review_tasks import contains_region_event, current_review, get_sheet_cells_snapshot, region_source_text
 from .review_issues import resolve_issue
 from .v5_contracts import IssueDecision
 from .workflow_common import (
@@ -96,30 +96,20 @@ def preview_batch(flow, conn, upload_id, scope, actor):
             else "issue"
         )
         if kind == "region":
+            if operation != "classify" or "classify" not in task.actions:
+                raise WorkflowError("region_classification_required", "该区域需通过明确用途或原件结果核对处理。")
             role = scope.role or (task.proposal.get("role") if task.proposal else None) or "auxiliary"
             coords = [coord for member in task.members for coord in member.get("coordinates", ())]
             if task.section not in sheet_cells_cache:
                 doc_row = conn.execute(
                     "SELECT stored_path FROM documents WHERE sha256=?", (upload["source_hash"],)
                 ).fetchone()
-                try:
-                    from .review_tasks import get_sheet_cells_snapshot
-
-                    sheet_cells_cache[task.section] = (
-                        get_sheet_cells_snapshot(doc_row[0], upload["source_hash"], task.section)
-                        if doc_row
-                        else {}
-                    )
-                except Exception:
-                    sheet_cells_cache[task.section] = {}
-            cell_map = sheet_cells_cache[task.section]
-            snippets = []
-            for coord in coords:
-                cell_text, cell_comment = cell_map.get(coord, ("", ""))
-                cleaned = " ".join((cell_text or cell_comment or "").split())
-                if cleaned:
-                    snippets.append(cleaned)
-            joined = " / ".join(snippets)
+                sheet_cells_cache[task.section] = get_sheet_cells_snapshot(
+                    doc_row[0], upload["source_hash"], task.section
+                )
+            joined = region_source_text(coords, sheet_cells_cache[task.section])
+            if contains_region_event(joined) and (len(selected) != 1 or role != "note"):
+                raise WorkflowError("region_event_review_required", "含异常说明的区域须逐项核对并明确留作说明。")
             text_preview = joined[:30]
             for member in task.members:
                 plans.append({
@@ -138,7 +128,8 @@ def preview_batch(flow, conn, upload_id, scope, actor):
                 "text_truncated": len(joined) > 30,
                 "fields": {"role": {"before": "unclassified", "after": role}},
                 "operation": "classify",
-                "explanation": task.proposal.get("reason", task.detail),
+                "explanation": ("原文随来源留存，关联检测结果仍按各自任务核对。"
+                                if role == "note" else task.proposal.get("reason", task.detail)),
                 "evidence": [e.model_dump(mode="json") for e in task.evidence],
                 "affected_results": 0,
             })

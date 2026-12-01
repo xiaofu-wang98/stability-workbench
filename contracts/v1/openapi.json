@@ -11097,6 +11097,17 @@
             ],
             "title": "Specification Id"
           },
+          "formal_source_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Formal Source Id"
+          },
           "confirm_draft_disclaimer": {
             "type": "boolean",
             "title": "Confirm Draft Disclaimer",

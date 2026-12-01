@@ -347,8 +347,8 @@ function selectGuidanceOption(card: TaskCard, opt: GuidanceOption) {
 }
 
 function switchToManual(card: TaskCard) {
-  if (!card.fields.length && card.primary_candidate_id) {
-    emit('edit', card.primary_candidate_id);
+  if (!card.fields.length) {
+    if (card.primary_candidate_id) emit('edit', card.primary_candidate_id);
     return;
   }
   let mIdx = card.quick_choices.findIndex(q => q.operation === 'manual' && q.requires_input);
@@ -368,9 +368,13 @@ function switchToManual(card: TaskCard) {
   selectChoice(card, mIdx);
 }
 
+function canEnterManual(card: TaskCard): boolean {
+  return Boolean(card.fields.length || card.primary_candidate_id)
+    && (card.actions.includes('manual') || card.actions.includes('edit') || Boolean(card.exception));
+}
+
 function canOfferManualButton(card: TaskCard): boolean {
-  if (card.quick_choices.some(q => q.operation === 'manual' && q.requires_input)) return false;
-  return card.actions.includes('manual') || card.actions.includes('edit') || Boolean(card.exception);
+  return canEnterManual(card) && !card.quick_choices.some(q => q.operation === 'manual' && q.requires_input);
 }
 
 async function applyTaskCard(card: TaskCard) {
@@ -899,7 +903,7 @@ function confirmUndo() {
                   {{ fieldNames[k] || k }}: <strong>{{ v }}</strong>
                 </span>
               </div>
-              <div class="switch-manual-row">
+              <div v-if="canEnterManual(card)" class="switch-manual-row">
                 <NButton text size="tiny" type="info" @click="switchToManual(card)">改为人工输入解释</NButton>
               </div>
             </template>

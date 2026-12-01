@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -24,6 +26,7 @@ from .business_worksheets import (
     infer_orientation_from_text,
 )
 from .coa import _standard, batch_profile_memory, render_coa, render_coa_excel
+from .coa_workbench import normalize_manufacture_date
 from .models import Model, StabilityRecord, Text, digest
 from .permissions import Capability, require
 from .platform_catalog import match_platform_assay, resolve_category_metadata
@@ -60,6 +63,7 @@ class CoaDeliveryRequest(Model):
     language: Literal["zh", "en", "bilingual"] = "bilingual"
     sample_id: str | None = None
     specification_id: str | None = None
+    formal_source_id: str | None = None
     confirm_draft_disclaimer: bool = False
     basis: str = Field(default="", max_length=500)
 
@@ -95,7 +99,7 @@ def build_download_filename(
 
     if kind == "coa":
         draft_tag = "草稿0M" if is_draft else "正式"
-        parts = ["COA", batch_tag, draft_tag, stamp]
+        parts = ["COA", batch_tag, draft_tag, "" if is_draft else sanitize_filename_part(scope_tag), stamp]
         return "_".join(p for p in parts if p) + f".{ext}"
 
     kind_suffix = {
@@ -155,6 +159,7 @@ def _render_structured_coa_excel(
     rows: list[dict[str, Any]],
     is_draft: bool,
     source_note: str,
+    manufacture_date: str = "",
 ) -> bytes:
     wb = Workbook()
     ws = wb.active
@@ -194,13 +199,15 @@ def _render_structured_coa_excel(
     if is_draft:
         ws["A2"].fill = draft_fill
     ws["A2"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-    ws.row_dimensions[2].height = 22
+    ws.row_dimensions[2].height = 22 if is_draft else 34
 
     stage_summary = " · ".join(p for p in (material_stage or sample_type, process_scale, batch_phase) if p)
     meta_rows = [
         ("项目编号 / Project", project, "产品批号 / Batch No.", batch),
         ("材料与批次阶段 / Stage", stage_summary or "—", "规格 / Specification", presentation or "—"),
-        ("参考检测/放入日期 / Date", release_date or "—", "报告状态 / Status", "草稿（源自稳定性0M）" if is_draft else "正式放行"),
+        ("参考检测/放入日期 / Date" if is_draft else "生产日期 / Manufacturing Date",
+         (release_date if is_draft else manufacture_date) or "—",
+         "报告状态 / Status", "草稿（源自稳定性0M）" if is_draft else "正式放行"),
     ]
     for r_idx, (l1, v1, l2, v2) in enumerate(meta_rows, 3):
         ws.merge_cells(start_row=r_idx, start_column=2, end_row=r_idx, end_column=3)
@@ -283,6 +290,7 @@ def _render_structured_coa_docx(
     expiry_date: str = "",
     storage_condition: str = "",
     protocol_basis: str = "",
+    source_filename: str = "",
 ) -> bytes:
     from .display_formatting import bilingual_label
 
@@ -343,7 +351,11 @@ def _render_structured_coa_docx(
         set_cell_shading(r.cells[0], "F3F4F6")
         set_cell_shading(r.cells[2], "F3F4F6")
 
-    doc.add_paragraph("")
+    if source_filename:
+        label = {"zh": "放行来源", "en": "Release source", "bilingual": "放行来源 / Release source"}[lang]
+        doc.add_paragraph(f"{label} · {source_filename}")
+    else:
+        doc.add_paragraph("")
 
     headers = [
         bilingual_label("大类", lang, sep="\n"),
@@ -388,6 +400,102 @@ def _render_structured_coa_docx(
     return buf.getvalue()
 
 
+def _saved_coas(conn, project: str, batch: str | None = None) -> dict[str, dict[str, Any]]:
+    rows = conn.execute(
+        """SELECT cv.*, s.batch, s.sample_type, s.presentation, s.purpose, sp.filename, sp.preview_json
+           FROM coa_versions cv
+           JOIN sample_entities s ON s.id=cv.sample_id AND s.deleted_at IS NULL
+           JOIN specifications sp ON sp.id=cv.specification_id
+           WHERE s.project=? AND (? IS NULL OR s.batch=?)
+             AND cv.version=(SELECT MAX(v.version) FROM coa_versions v
+                             WHERE v.sample_id=cv.sample_id AND v.specification_id=cv.specification_id)""",
+        (project, batch, batch),
+    )
+    saved = {}
+    for row in rows:
+        values = json.loads(row["values_json"])
+        preview = json.loads(row["preview_json"])
+        sample_id, specification_id = row["sample_id"], row["specification_id"]
+        source_id = "saved_" + digest([sample_id, specification_id])
+        standard = row["filename"]
+        sample_label = " · ".join(p for p in (
+            row["sample_type"], clean_placeholder(row["presentation"]),
+            "参考品" if row["purpose"] == "reference" else "",
+        ) if p)
+        saved[source_id] = {
+            "batch": row["batch"],
+            "option": {
+                "id": source_id, "sample_id": sample_id, "specification_id": specification_id,
+                "spec_filename": standard, "standard": standard, "version": row["version"],
+                "word_supported": not bool(preview.get("scan_id")),
+                "item_count": sum(bool(str(value or "").strip()) for value in values.values()),
+                "label": f"{standard} · 工作台 v{row['version']} · {sample_label} · {sample_id[-8:]}",
+            },
+            "values": values,
+        }
+    return saved
+
+
+@dataclass
+class _ReleaseCoa:
+    records: list[StabilityRecord] = field(default_factory=list)
+    document_hashes: tuple[str, ...] = ()
+    filenames: set[str] = field(default_factory=set)
+    manufacture_dates: set[str] = field(default_factory=set)
+    result_version_ids: list[str] = field(default_factory=list)
+
+    def option(self, source_id: str) -> dict[str, Any]:
+        key = self.records[0].key
+        source_filename = " / ".join(sorted(self.filenames))
+        standard = clean_placeholder(key.study_id)
+        label = " · ".join(p for p in (
+            standard or "未登记标准", source_filename, key.sample_type,
+            clean_placeholder(key.presentation), "参考品" if key.purpose == "reference" else "",
+            key.sample_id[-8:] if key.sample_id else "",
+        ) if p)
+        return {
+            "id": source_id, "sample_id": key.sample_id, "specification_id": None,
+            "standard": standard, "source_filename": source_filename, "label": label,
+            "item_count": len(self.records),
+        }
+
+
+def _add_release_coa_record(scopes, record: StabilityRecord, adopted, saved_pairs) -> None:
+    key = record.key
+    sources = json.loads(adopted["source_json"])
+    # Results published from the workbench are already represented by their saved sample/standard.
+    if any(s.get("kind") == "coa_workbench" and
+           (key.sample_id, s.get("specification_id")) in saved_pairs for s in sources):
+        return
+    document_hashes = tuple(sorted({s["document_hash"] for s in sources if s.get("document_hash")}))
+    source_id = "release_" + digest([
+        key.project, key.batch, key.sample_id, key.sample_type, key.presentation, key.purpose,
+        key.study_id, document_hashes,
+    ])
+    scope = scopes.setdefault(source_id, _ReleaseCoa(document_hashes=document_hashes))
+    scope.records.append(record)
+    scope.result_version_ids.append(adopted["id"])
+    for source in sources:
+        if source.get("filename"):
+            scope.filenames.add(source["filename"])
+        fields = (source.get("raw_json") or {}).get("fields") or {}
+        raw_date = (source.get("corrections") or {}).get("manufacture_date") or fields.get("manufacture_date")
+        if raw_date:
+            scope.manufacture_dates.add(normalize_manufacture_date(raw_date))
+
+
+def _formal_coa_options(saved_options, release_scopes) -> list[dict[str, Any]]:
+    options = list(saved_options)
+    options.extend(scope.option(source_id) for source_id, scope in release_scopes.items())
+    labels = Counter(option["label"] for option in options)
+    options = [
+        {**option, "label": f"{option['label']} · {option['id'].split('_', 1)[1][:10]}"}
+        if labels[option["label"]] > 1 else option
+        for option in options
+    ]
+    return sorted(options, key=lambda option: (option["label"].casefold(), option["id"]))
+
+
 def build_delivery_catalog(conn, project: str, worksheets, actor) -> dict[str, Any]:
     """Build unified delivery catalog: real batches, formal CoA / 0M readiness, clean worksheets, and filter options."""
     require(actor, Capability.VIEW)
@@ -405,7 +513,6 @@ def build_delivery_catalog(conn, project: str, worksheets, actor) -> dict[str, A
     samples_by_id = {r["id"]: dict(r) for r in sample_rows}
 
     spec_rows = conn.execute("SELECT id, filename, preview_json FROM specifications ORDER BY created_at DESC").fetchall()
-    specs_by_id: dict[str, dict[str, Any]] = {}
     project_specs: list[dict[str, Any]] = []
     for sr in spec_rows:
         prev = json.loads(sr["preview_json"]) if sr["preview_json"] else {}
@@ -416,31 +523,16 @@ def build_delivery_catalog(conn, project: str, worksheets, actor) -> dict[str, A
             "material_scope": prev.get("material_scope") or "",
             "word_supported": not bool(prev.get("scan_id")),
         }
-        specs_by_id[sr["id"]] = entry
         if not entry["project"] or entry["project"] == canonical_project:
             project_specs.append(entry)
 
-    coa_rows = conn.execute(
-        """SELECT cv.sample_id, cv.specification_id, MAX(cv.version) AS latest_version
-           FROM coa_versions cv
-           JOIN sample_entities s ON s.id = cv.sample_id AND s.deleted_at IS NULL
-           WHERE s.project = ?
-           GROUP BY cv.sample_id, cv.specification_id""",
-        (canonical_project,),
-    ).fetchall()
+    saved_coas = _saved_coas(conn, canonical_project)
     formal_coas_by_batch: dict[str, list[dict[str, Any]]] = {}
-    for cr in coa_rows:
-        sample = samples_by_id.get(cr["sample_id"])
-        spec = specs_by_id.get(cr["specification_id"])
-        if not sample:
-            continue
-        formal_coas_by_batch.setdefault(sample["batch"], []).append({
-            "sample_id": cr["sample_id"],
-            "specification_id": cr["specification_id"],
-            "spec_filename": spec["filename"] if spec else cr["specification_id"][:12],
-            "version": cr["latest_version"],
-            "word_supported": spec["word_supported"] if spec else False,
-        })
+    saved_pairs = set()
+    for entry in saved_coas.values():
+        option = entry["option"]
+        formal_coas_by_batch.setdefault(entry["batch"], []).append(option)
+        saved_pairs.add((option["sample_id"], option["specification_id"]))
 
     # 2. Load active worksheets with clean display names & orientation
     ws_rows = conn.execute(
@@ -469,6 +561,7 @@ def build_delivery_catalog(conn, project: str, worksheets, actor) -> dict[str, A
 
     worksheets_out: list[dict[str, Any]] = []
     batches_map: dict[str, dict[str, Any]] = {}
+    release_scopes_by_batch: dict[str, dict[str, _ReleaseCoa]] = {}
 
     def _ensure_batch(batch_no: str) -> dict[str, Any]:
         bmem = memory.get(batch_no, {})
@@ -616,6 +709,8 @@ def build_delivery_catalog(conn, project: str, worksheets, actor) -> dict[str, A
             b["orientations"].add(orient)
         if rec.key.study == "release":
             b["release_result_count"] += 1
+            scopes = release_scopes_by_batch.setdefault(rec.key.batch, {})
+            _add_release_coa_record(scopes, rec, adopted, saved_pairs)
         elif rec.key.month == 0:
             b["zero_m_keys"].add((rec.key.item, rec.key.method))
 
@@ -629,7 +724,10 @@ def build_delivery_catalog(conn, project: str, worksheets, actor) -> dict[str, A
         b["studies"] = sorted(b["studies"])
         b["conditions"] = sorted(b["conditions"])
         b["orientations"] = sorted(b["orientations"])
-        b["has_formal_coa"] = bool(b["formal_coas"] or b["release_result_count"] > 0)
+        b["formal_coa_sources"] = _formal_coa_options(
+            b["formal_coas"], release_scopes_by_batch.get(batch_no, {}),
+        )
+        b["has_formal_coa"] = bool(b["formal_coa_sources"])
         b["can_0m_draft"] = zero_m_cnt > 0
         b["worksheet_count"] = len(b["worksheet_ids"])
         batches_out.append(b)
@@ -655,6 +753,27 @@ def build_delivery_catalog(conn, project: str, worksheets, actor) -> dict[str, A
     }
 
 
+def _select_formal_coa(command: CoaDeliveryRequest, saved, release_scopes) -> dict[str, Any]:
+    options = _formal_coa_options((entry["option"] for entry in saved.values()), release_scopes)
+    matches = [
+        option for option in options
+        if (not command.formal_source_id or option["id"] == command.formal_source_id)
+        and (not command.sample_id or option["sample_id"] == command.sample_id)
+        and (not command.specification_id or option["specification_id"] == command.specification_id)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise WorkflowError("formal_coa_ambiguous", "该批号有多份正式放行依据。请在交付中明确选择一份后再导出。", 409)
+    if command.formal_source_id or command.sample_id or command.specification_id:
+        raise WorkflowError("formal_coa_scope_missing", "所选放行来源、样品或标准与当前批号不匹配，或来源已变更。请刷新后重新选择。", 409)
+    raise WorkflowError(
+        "formal_coa_missing",
+        f"批号 {command.batch.strip()} 暂无已录入的正式放行 CoA 或放行结果。请先在「标准与 CoA 中心」录入正式放行，或生成稳定性 0M 草稿。",
+        409,
+    )
+
+
 def export_coa_delivery(conn, store, project: str, command: CoaDeliveryRequest, actor) -> dict[str, Any]:
     """Generate and archive a formal or 0M-draft CoA (Excel or Word) into workflow_exports."""
     require(actor, Capability.EXPORT)
@@ -673,53 +792,37 @@ def export_coa_delivery(conn, store, project: str, command: CoaDeliveryRequest, 
 
     memory = batch_profile_memory(conn, canonical_project)
     bmem = memory.get(batch, {})
-    sample_row = None
-    if command.sample_id:
-        sample_row = conn.execute(
-            "SELECT * FROM sample_entities WHERE id=? AND project=? AND deleted_at IS NULL",
-            (command.sample_id, canonical_project),
-        ).fetchone()
-    if sample_row is None:
-        sample_row = conn.execute(
-            "SELECT * FROM sample_entities WHERE project=? AND batch=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
-            (canonical_project, batch),
-        ).fetchone()
-
-    content_bytes: bytes | None = None
-    item_count = 0
-    source_note = ""
-    used_spec_id = command.specification_id or ""
-    used_sample_id = sample_row["id"] if sample_row else ""
+    formal_source = None
+    source_evidence = {}
+    used_sample_id = None
+    used_spec_id = None
 
     if not is_draft:
-        # Priority 1: Formal CoA version recorded against a Quality Specification
-        coa_version_row = None
-        if used_sample_id and used_spec_id:
-            coa_version_row = conn.execute(
-                """SELECT sample_id, specification_id, version, values_json
-                   FROM coa_versions WHERE sample_id=? AND specification_id=?
-                   ORDER BY version DESC LIMIT 1""",
-                (used_sample_id, used_spec_id),
-            ).fetchone()
-        else:
-            coa_version_row = conn.execute(
-                """SELECT cv.sample_id, cv.specification_id, cv.version, cv.values_json
-                   FROM coa_versions cv
-                   JOIN sample_entities s ON s.id = cv.sample_id AND s.deleted_at IS NULL
-                   WHERE s.project = ? AND s.batch = ?
-                   ORDER BY cv.created_at DESC, cv.version DESC LIMIT 1""",
-                (canonical_project, batch),
-            ).fetchone()
+        saved = _saved_coas(conn, canonical_project, batch)
+        saved_pairs = {(entry["option"]["sample_id"], entry["option"]["specification_id"]) for entry in saved.values()}
+        release_scopes: dict[str, _ReleaseCoa] = {}
+        for _, adopted in selected_rows(conn, canonical_project, ResultFilter(batch=batch, study="release")):
+            if adopted:
+                record = StabilityRecord.model_validate_json(adopted["record_json"])
+                _add_release_coa_record(release_scopes, record, adopted, saved_pairs)
+        formal_source = _select_formal_coa(command, saved, release_scopes)
+        source_id = formal_source["id"]
+        used_sample_id, used_spec_id = formal_source["sample_id"], formal_source["specification_id"]
+        sample_row = conn.execute(
+            "SELECT * FROM sample_entities WHERE id=? AND project=? AND batch=? AND deleted_at IS NULL",
+            (used_sample_id, canonical_project, batch),
+        ).fetchone() if used_sample_id else None
+        sample = dict(sample_row) if sample_row else {}
+        item_count = formal_source["item_count"]
 
-        if coa_version_row is not None:
-            sample = dict(conn.execute("SELECT * FROM sample_entities WHERE id=?", (coa_version_row["sample_id"],)).fetchone())
-            spec, preview = _standard(conn, coa_version_row["specification_id"], sample)
-            values = json.loads(coa_version_row["values_json"])
-            used_sample_id = sample["id"]
-            used_spec_id = spec["id"]
+        if source_id in saved:
+            spec, preview = _standard(conn, used_spec_id, sample)
+            values = saved[source_id]["values"]
+            version = formal_source["version"]
+            source_evidence = {"coa_version": version}
             is_xlsx_spec = str(spec["filename"] or "").lower().endswith(".xlsx")
             if ext == "xlsx":
-                content_bytes = render_coa_excel(spec, preview, sample, coa_version_row["version"], values)
+                content_bytes = render_coa_excel(spec, preview, sample, version, values)
             elif preview.get("scan_id") or is_xlsx_spec or command.language in {"zh", "en"}:
                 from .display_formatting import format_numeric_by_criterion, translate_qc_text
                 structured_rows = []
@@ -758,7 +861,7 @@ def export_coa_delivery(conn, store, project: str, command: CoaDeliveryRequest, 
                     release_date="",
                     rows=structured_rows,
                     is_draft=False,
-                    source_note=f"正式放行 CoA（版本 v{coa_version_row['version']} · 标准 {spec['filename']}）",
+                    source_note=f"正式放行 CoA（版本 v{version} · 标准 {spec['filename']}）",
                     language=command.language,
                     product_name=sample.get("product_name") or "",
                     manufacture_date=sample.get("manufacture_date") or "",
@@ -767,36 +870,31 @@ def export_coa_delivery(conn, store, project: str, command: CoaDeliveryRequest, 
                     protocol_basis=spec["filename"],
                 )
             else:
-                content_bytes = render_coa(spec, preview, sample, coa_version_row["version"], values)
-            item_count = len(values)
-            source_note = f"正式放行 CoA（版本 v{coa_version_row['version']} · 标准 {spec['filename']}）"
+                content_bytes = render_coa(spec, preview, sample, version, values)
         else:
-            # Priority 2: Adopted study='release' records imported from release_coa Excel
-            release_entries = []
-            for _, adopted in selected_rows(conn, canonical_project, ResultFilter(batch=batch, study="release")):
-                if not adopted:
-                    continue
-                rec = StabilityRecord.model_validate_json(adopted["record_json"])
-                release_entries.append(rec)
-            if not release_entries:
-                raise WorkflowError(
-                    "formal_coa_missing",
-                    f"批号 {batch} 暂无已录入的正式放行 CoA 或放行结果。请先在「标准与 CoA 中心」录入正式放行，或勾选「以稳定性 0M 数据生成 CoA 草稿」。",
-                    409,
-                )
-            rows_data = _records_to_coa_rows(release_entries, language=command.language)
-            item_count = len(rows_data)
-            source_note = f"正式放行结果库（共 {item_count} 项）"
-            pres = clean_placeholder((sample_row["presentation"] if sample_row else "") or release_entries[0].key.presentation)
+            scope = release_scopes[source_id]
+            first = scope.records[0].key
+            standard = formal_source["standard"]
+            filename = formal_source["source_filename"]
+            source_evidence = {
+                "source_filename": filename,
+                "document_hashes": scope.document_hashes,
+                "result_version_ids": sorted(scope.result_version_ids),
+            }
+            rows_data = _records_to_coa_rows(scope.records, language=command.language, merge_results=False)
+            source_note = " · ".join(p for p in (f"检验依据 {standard or '—'}", filename, f"正式放行（{item_count} 项）") if p)
+            manufacture_date = sample.get("manufacture_date") or ""
+            if scope.manufacture_dates:
+                manufacture_date = next(iter(scope.manufacture_dates)) if len(scope.manufacture_dates) == 1 else ""
             render_fn = _render_structured_coa_excel if ext == "xlsx" else _render_structured_coa_docx
             extra_kwargs = (
                 {
                     "language": command.language,
-                    "product_name": (sample_row["product_name"] if sample_row and "product_name" in sample_row.keys() else "") or "",
-                    "manufacture_date": (sample_row["manufacture_date"] if sample_row and "manufacture_date" in sample_row.keys() else "") or "",
-                    "expiry_date": (sample_row["expiry_date"] if sample_row and "expiry_date" in sample_row.keys() else "") or "",
-                    "storage_condition": (sample_row["storage_condition"] if sample_row and "storage_condition" in sample_row.keys() else "") or "",
-                    "protocol_basis": release_entries[0].key.study_id if release_entries else "",
+                    "product_name": sample.get("product_name") or "",
+                    "expiry_date": sample.get("expiry_date") or "",
+                    "storage_condition": sample.get("storage_condition") or "",
+                    "protocol_basis": standard,
+                    "source_filename": filename,
                 }
                 if ext == "docx"
                 else {}
@@ -804,18 +902,32 @@ def export_coa_delivery(conn, store, project: str, command: CoaDeliveryRequest, 
             content_bytes = render_fn(
                 project=canonical_project,
                 batch=batch,
-                sample_type=(sample_row["sample_type"] if sample_row else "") or release_entries[0].key.sample_type,
-                material_stage=(sample_row["material_stage"] if sample_row else "") or bmem.get("material_stage", ""),
-                process_scale=(sample_row["process_scale"] if sample_row else "") or bmem.get("process_scale", ""),
-                batch_phase=(sample_row["batch_phase"] if sample_row else "") or bmem.get("batch_phase", ""),
-                presentation=pres,
+                sample_type=first.sample_type,
+                material_stage=sample.get("material_stage") or "",
+                process_scale=sample.get("process_scale") or "",
+                batch_phase=sample.get("batch_phase") or "",
+                presentation=clean_placeholder(first.presentation) or clean_placeholder(sample.get("presentation") or ""),
                 release_date="",
                 rows=rows_data,
                 is_draft=False,
                 source_note=source_note,
+                manufacture_date=manufacture_date,
                 **extra_kwargs,
             )
     else:
+        sample_row = None
+        if command.sample_id:
+            sample_row = conn.execute(
+                "SELECT * FROM sample_entities WHERE id=? AND project=? AND deleted_at IS NULL",
+                (command.sample_id, canonical_project),
+            ).fetchone()
+        if sample_row is None:
+            sample_row = conn.execute(
+                "SELECT * FROM sample_entities WHERE project=? AND batch=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+                (canonical_project, batch),
+            ).fetchone()
+        used_sample_id = sample_row["id"] if sample_row else None
+
         # 0M Draft CoA from adopted month=0 stability records
         zero_m_records: list[StabilityRecord] = []
         for _, adopted in selected_rows(conn, canonical_project, ResultFilter(batch=batch)):
@@ -867,10 +979,15 @@ def export_coa_delivery(conn, store, project: str, command: CoaDeliveryRequest, 
         )
 
     export_id = uid("coa")
+    scope_tag = ""
+    if formal_source:
+        standard_tag = sanitize_filename_part(formal_source["standard"], max_len=29)
+        scope_tag = "-".join(filter(None, (standard_tag, formal_source["id"].split("_", 1)[1][:10])))
     download_filename = build_download_filename(
         canonical_project,
         "coa",
         batches=[batch],
+        scope_tag=scope_tag,
         ext=ext,
         is_draft=is_draft,
     )
@@ -881,6 +998,7 @@ def export_coa_delivery(conn, store, project: str, command: CoaDeliveryRequest, 
     file_path.write_bytes(content_bytes)
     sha = hashlib.sha256(content_bytes).hexdigest()
 
+    scope_label = f"正式放行 · {formal_source['label']}" if formal_source else "草稿 · 源自稳定性0M"
     snapshot = {
         "project": canonical_project,
         "revision": proj["revision"],
@@ -889,10 +1007,12 @@ def export_coa_delivery(conn, store, project: str, command: CoaDeliveryRequest, 
         "source_mode": command.source_mode,
         "is_draft": is_draft,
         "batches": [batch],
-        "sample_id": used_sample_id or None,
-        "specification_id": used_spec_id or None,
+        "sample_id": used_sample_id,
+        "specification_id": used_spec_id,
+        "formal_source": {**formal_source, **source_evidence} if formal_source else None,
+        "language": command.language,
         "item_count": item_count,
-        "scope_summary": f"{'草稿 · 源自稳定性0M' if is_draft else '正式放行'} · {ext.upper()} · {item_count} 项",
+        "scope_summary": f"{scope_label} · {ext.upper()} · {item_count} 项",
         "download_filename": download_filename,
         "basis": command.basis.strip(),
         "reuse_params": {
@@ -901,7 +1021,10 @@ def export_coa_delivery(conn, store, project: str, command: CoaDeliveryRequest, 
             "batch": batch,
             "coa_source_mode": command.source_mode,
             "coa_format": ext,
-            "specification_id": used_spec_id or None,
+            "specification_id": used_spec_id,
+            "sample_id": used_sample_id,
+            "formal_source_id": formal_source["id"] if formal_source else None,
+            "language": command.language,
         },
     }
     snapshot["snapshot_id"] = digest(snapshot)
@@ -921,19 +1044,22 @@ def export_coa_delivery(conn, store, project: str, command: CoaDeliveryRequest, 
         "download_filename": download_filename,
         "format": ext,
         "source_mode": command.source_mode,
+        "formal_source_id": formal_source["id"] if formal_source else None,
         "is_draft": is_draft,
         "item_count": item_count,
     }
 
 
-def _records_to_coa_rows(records: list[StabilityRecord], *, language: str = "bilingual") -> list[dict[str, Any]]:
-    """Deduplicate records by (item, method), align decimal precision to criterion, and sort into 6 categories."""
+def _records_to_coa_rows(
+    records: list[StabilityRecord], *, language: str = "bilingual", merge_results: bool = True,
+) -> list[dict[str, Any]]:
+    """Format results by category, with item/method consolidation for stability 0M drafts."""
     from .display_formatting import format_numeric_by_criterion, translate_qc_text
 
     lang = language if language in {"zh", "en", "bilingual"} else "bilingual"
-    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    grouped: dict[tuple[str, str] | str, dict[str, Any]] = {}
     for rec in records:
-        key = (rec.key.item, rec.key.method)
+        key = (rec.key.item, rec.key.method) if merge_results else rec.key.slot_id
         criterion = "；".join(dict.fromkeys(s.criterion_text.strip() for s in rec.standards if s.criterion_text.strip()))
         val = (rec.result.raw_text or "").strip()
         unit = (rec.result.unit or "").strip()
@@ -1078,6 +1204,9 @@ def enrich_delivery_history_row(row: Any) -> dict[str, Any]:
             cnt = len(snap.get("entries") or [])
             st_label = STUDY_ZH_LABELS.get(flt.get("study", ""), flt.get("study", ""))
             scope_summary = " · ".join(p for p in (st_label, flt.get("condition", ""), f"{cnt} 条结果" if cnt else "") if p)
+
+    if kind == "coa" and not is_draft and not snap.get("formal_source") and not snap.get("specification_id"):
+        scope_summary = " · ".join(filter(None, ("早期导出，放行来源待核对", scope_summary)))
 
     download_filename = snap.get("download_filename") or build_download_filename(
         project,
