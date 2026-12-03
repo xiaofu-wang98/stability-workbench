@@ -34,6 +34,12 @@ class SampleInput(BaseModel):
     presentation: Label = ''
     packaging: Label = ''
     purpose: Annotated[Label, Field(min_length=1)]
+    process_scale: Label = ''
+    batch_phase: Label = ''
+    product_name: Label = ''
+    manufacture_date: Label = ''
+    expiry_date: Label = ''
+    storage_condition: Label = ''
 
 
 class SampleEntry(BaseModel):
@@ -45,6 +51,12 @@ class SampleEntry(BaseModel):
     presentation: str
     packaging: str
     purpose: str
+    process_scale: str = ''
+    batch_phase: str = ''
+    product_name: str = ''
+    manufacture_date: str = ''
+    expiry_date: str = ''
+    storage_condition: str = ''
     source: str
     created_at: str
     deleted_at: str | None
@@ -56,23 +68,133 @@ class CoaSave(BaseModel):
     idempotency_key: Annotated[Label, Field(min_length=1)]
     values: dict[str, Result] = Field(max_length=500)
     upload_id: Label = ''
+    docx_source_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 def ensure_sample(conn, project, command, actor):
-    fields = tuple(command.model_dump().values())
+    core_fields = (
+        command.batch,
+        command.material_stage,
+        command.sample_type,
+        command.presentation,
+        command.packaging,
+        command.purpose,
+    )
     matches = conn.execute("""SELECT * FROM sample_entities WHERE project=? AND batch=? AND material_stage=?
                               AND sample_type=? AND presentation=? AND packaging=? AND purpose=? AND deleted_at IS NULL""",
-                           (project, *fields)).fetchall()
+                           (project, *core_fields)).fetchall()
     if len(matches) > 1:
         raise WorkflowError('sample_ambiguous', '存在多个相同属性的样品，请选择已有样品。', 409)
     if matches:
-        return dict(matches[0])
+        existing = dict(matches[0])
+        updates = {}
+        for col in ('process_scale', 'batch_phase', 'product_name', 'manufacture_date', 'expiry_date', 'storage_condition'):
+            val = getattr(command, col, '')
+            if val and not (existing.get(col) or '').strip():
+                updates[col] = val
+        if updates:
+            sets = ', '.join(f'{k}=?' for k in updates)
+            conn.execute(f'UPDATE sample_entities SET {sets} WHERE id=?', (*updates.values(), existing['id']))
+            bump(conn, project)
+            event(conn, project, existing['id'], 'sample_metadata_update', actor, '补全样品规模、阶段与放行元数据', updates)
+            existing.update(updates)
+        return existing
     sample_id = uid('sample')
-    conn.execute("""INSERT INTO sample_entities(id,project,batch,material_stage,sample_type,presentation,packaging,purpose,source)
-                    VALUES (?,?,?,?,?,?,?,?,'manual')""", (sample_id, project, *fields))
+    conn.execute(
+        """INSERT INTO sample_entities(id,project,batch,material_stage,sample_type,presentation,packaging,purpose,
+           process_scale,batch_phase,product_name,manufacture_date,expiry_date,storage_condition,source)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'manual')""",
+        (
+            sample_id, project, *core_fields,
+            command.process_scale, command.batch_phase,
+            command.product_name, command.manufacture_date,
+            command.expiry_date, command.storage_condition,
+        ),
+    )
     bump(conn, project)
     event(conn, project, sample_id, 'sample_create', actor, '登记样品', command.model_dump())
     return dict(conn.execute('SELECT * FROM sample_entities WHERE id=?', (sample_id,)).fetchone())
+
+
+def batch_profile_memory(conn, project: str) -> dict[str, dict[str, str]]:
+    """Remember latest non-empty material_stage, process_scale, and batch_phase per batch in a project."""
+    rows = conn.execute(
+        """SELECT batch, material_stage, process_scale, batch_phase
+           FROM sample_entities
+           WHERE project=? AND deleted_at IS NULL
+           ORDER BY created_at DESC, rowid DESC""",
+        (project,),
+    ).fetchall()
+    memory: dict[str, dict[str, str]] = {}
+    for row in rows:
+        b = (row['batch'] or '').strip()
+        if not b:
+            continue
+        entry = memory.setdefault(b, {'material_stage': '', 'process_scale': '', 'batch_phase': ''})
+        for col in ('material_stage', 'process_scale', 'batch_phase'):
+            val = (row[col] or '').strip() if col in row.keys() else ''
+            if val and not entry[col]:
+                entry[col] = val
+    return memory
+
+
+def update_sample_metadata(
+    conn,
+    project: str,
+    sample_id: str,
+    actor,
+    *,
+    material_stage: str | None = None,
+    process_scale: str | None = None,
+    batch_phase: str | None = None,
+    product_name: str | None = None,
+    manufacture_date: str | None = None,
+    expiry_date: str | None = None,
+    storage_condition: str | None = None,
+    presentation: str | None = None,
+    packaging: str | None = None,
+    reason: str = '补全样品规模、阶段与放行元数据',
+) -> dict:
+    row = conn.execute(
+        'SELECT * FROM sample_entities WHERE project=? AND id=? AND deleted_at IS NULL',
+        (project, sample_id),
+    ).fetchone()
+    if row is None:
+        raise WorkflowError('sample_missing', '找不到对应样品记录。', 404)
+    before = dict(row)
+    updates = {}
+    for key, val in (
+        ('material_stage', material_stage),
+        ('process_scale', process_scale),
+        ('batch_phase', batch_phase),
+        ('product_name', product_name),
+        ('manufacture_date', manufacture_date),
+        ('expiry_date', expiry_date),
+        ('storage_condition', storage_condition),
+        ('presentation', presentation),
+        ('packaging', packaging),
+    ):
+        if val is not None:
+            cleaned = val.strip()
+            if key == 'material_stage' and not cleaned:
+                continue
+            if cleaned != (before.get(key) or ''):
+                updates[key] = cleaned
+    if updates:
+        sets = ', '.join(f'{k}=?' for k in updates)
+        conn.execute(f'UPDATE sample_entities SET {sets} WHERE id=?', (*updates.values(), sample_id))
+        bump(conn, project)
+        event(
+            conn,
+            project,
+            sample_id,
+            'sample_metadata_update',
+            actor,
+            reason,
+            {'before': {k: before.get(k, '') for k in updates}, 'after': updates},
+        )
+        before.update(updates)
+    return before
 
 
 def _key(row):
@@ -110,6 +232,20 @@ def _tables(spec, preview):
     return doc, [doc.tables[index - 1] for index in indices], indices
 
 
+COA_EXCEL_HEADER_ROW = 6
+COA_EXCEL_DATA_START_ROW = 7
+COA_EXCEL_RESULT_COL = 7
+COA_EXCEL_COLS = 9
+
+
+def _row_get(row, key: str, default: str = "") -> str:
+    if isinstance(row, dict):
+        val = row.get(key, default)
+    else:
+        val = row[key] if key in row.keys() else default
+    return "" if val is None else str(val)
+
+
 def render_coa(spec, preview, sample, version, values):
     doc, tables, indices = _tables(spec, preview)
     doc.core_properties.identifier = f"stability-coa:{sample['id']}:{spec['id']}:{version}"
@@ -125,6 +261,27 @@ def render_coa(spec, preview, sample, version, values):
                 row.cells[-1].text = sample['batch']
             elif number in allowed_rows:
                 row.cells[-1].text = values.get(f'{index}:{number}', '')
+
+    # Insert controlled CoA title & bilingual metadata paragraphs before tables[0] (preserves table count for round-trip read_coa)
+    if tables:
+        first_tbl = tables[0]._tbl
+        proj = _row_get(sample, 'project')
+        title_p = doc.add_paragraph(f"{proj} 放行检验报告 / Certificate of Analysis (CoA)".strip())
+        if title_p.runs:
+            title_p.runs[0].bold = True
+        meta_p = doc.add_paragraph(
+            f"批号 / Batch No.：{sample['batch']}    类别 / Category：{_row_get(sample, 'sample_type')}    "
+            f"规格 / Strength：{_row_get(sample, 'presentation')}    材料阶段 / Stage：{_row_get(sample, 'material_stage')}"
+        )
+        basis_p = doc.add_paragraph(
+            f"检验依据 / Specification：{_row_get(spec, 'filename')}    版本号 / Version：{version:02d}"
+        )
+        for p in (title_p, meta_p, basis_p):
+            first_tbl.addprevious(p._p)
+        doc.add_paragraph("起草人/日期 (Author/Date)：____________________    QC审核人/日期 (QC Reviewer/Date)：____________________")
+        doc.add_paragraph("QC批准人/日期 (QC Approver/Date)：____________________    QA批准人/日期 (QA Approver/Date)：____________________")
+        doc.add_paragraph(f"变更历史 / Change History：版本 {version:02d} — 基于受控质量标准生成放行检验报告。")
+
     output = BytesIO()
     doc.save(output)
     return output.getvalue()
@@ -138,51 +295,167 @@ def render_coa_excel(spec, preview, sample, version, values):
     # 元数据隐藏表
     meta_ws = wb.create_sheet(title="_stability_coa")
     meta_ws.sheet_state = "hidden"
-    meta_ws.append(["sample_id", "specification_id", "version", "batch"])
-    meta_ws.append([sample["id"], spec["id"], version, sample["batch"]])
+    meta_ws.append(["sample_id", "specification_id", "version", "batch", "header_row", "result_col"])
+    meta_ws.append([sample["id"], spec["id"], version, sample["batch"], COA_EXCEL_HEADER_ROW, COA_EXCEL_RESULT_COL])
 
-    # 表头列
-    headers = ["序号", "类别", "检测项目", "检测方法", "方法编号(SOP)", "质量标准(Acceptance Criteria)", f"{sample['batch']} (放行结果)"]
-    ws.append(headers)
-
-    # 样式配置
-    header_font = Font(name="Arial", size=11, bold=True, color="FFFFFF")
-    header_fill = PatternFill(start_color="1F497D", end_color="1F497D", fill_type="solid")
+    # 样式配置（对齐 TPL-03 与 QC-运营 检验报告）
+    title_font = Font(name="Microsoft YaHei", size=13, bold=True, color="FFFFFF")
+    header_font = Font(name="Microsoft YaHei", size=10, bold=True, color="FFFFFF")
+    label_font = Font(name="Microsoft YaHei", size=9.5, bold=True, color="0F172A")
+    body_font = Font(name="Microsoft YaHei", size=9.5, color="1E293B")
+    navy_fill = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
+    meta_fill = PatternFill(start_color="EEF4FA", end_color="EEF4FA", fill_type="solid")
+    cat_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
     align_center = Alignment(horizontal="center", vertical="center", wrap_text=True)
     align_left = Alignment(horizontal="left", vertical="center", wrap_text=True)
-    thin_border = Border(
-        left=Side(style='thin', color='D9D9D9'),
-        right=Side(style='thin', color='D9D9D9'),
-        top=Side(style='thin', color='D9D9D9'),
-        bottom=Side(style='thin', color='D9D9D9')
-    )
+    thin = Side(style="thin", color="CBD5E1")
+    thin_border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
-    for col_idx in range(1, len(headers) + 1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.font = header_font
-        cell.fill = header_fill
+    proj = _row_get(sample, "project")
+    stype = _row_get(sample, "sample_type")
+    stage = _row_get(sample, "material_stage")
+    pres = _row_get(sample, "presentation")
+    spec_file = _row_get(spec, "filename")
+    report_no = f"CoA-{proj}-{sample['batch']}-{version:02d}" if proj else f"CoA-{sample['batch']}-{version:02d}"
+
+    # Row 1: Controlled CoA title banner (no logo)
+    ws.merge_cells("A1:I1")
+    ws["A1"] = f"{proj} 放行检验报告 / Certificate of Analysis (CoA)".strip()
+    for c in range(1, COA_EXCEL_COLS + 1):
+        cell = ws.cell(1, c)
+        cell.font = title_font
+        cell.fill = navy_fill
         cell.alignment = align_center
+        cell.border = thin_border
+    ws.row_dimensions[1].height = 28
+
+    # Rows 2-4: Controlled CoA metadata aligned to QC-运营 & TPL-03
+    meta_rows = [
+        ("品名 / Product Name", f"{proj} {stype}".strip(), "批号 / Lot/Batch No.", sample["batch"], "类别 / Category", stype, "材料阶段 / Stage", stage),
+        ("规格 / Strength", pres, "生产日期 / Mfg Date", "", "有效期至 / Expiry Date", "", "贮存条件 / Storage", ""),
+        ("检验依据 / Specification", spec_file, "", "", "", "", "报告编号 / Report No.", f"{report_no} (v{version:02d})"),
+    ]
+    for r_i, mrow in enumerate(meta_rows, 2):
+        for c_i, val in enumerate(mrow, 1):
+            cell = ws.cell(r_i, c_i, val)
+            is_lbl = (r_i < 4 and c_i in {1, 3, 5, 7}) or (r_i == 4 and c_i in {1, 7})
+            cell.font = label_font if is_lbl else body_font
+            if is_lbl:
+                cell.fill = meta_fill
+            cell.alignment = align_center if is_lbl else align_left
+            cell.border = thin_border
+        ws.cell(r_i, 9).border = thin_border
+        ws.merge_cells(start_row=r_i, start_column=8, end_row=r_i, end_column=9)
+        if r_i == 4:
+            ws.merge_cells(start_row=4, start_column=2, end_row=4, end_column=6)
+        ws.row_dimensions[r_i].height = 22
+    ws.row_dimensions[5].height = 8
+
+    # Row 6: Table Header
+    headers = [
+        "序号\nNo.",
+        "大类\nCategory",
+        "检验项目\nTest Item",
+        "分析方法\nMethod",
+        "方法编号\nSOP No.",
+        "质量标准\nAcceptance Criteria",
+        f"{sample['batch']} (放行结果)",
+        "结果判定\nEvaluation",
+        "备注\nRemark",
+    ]
+    for col_idx, h in enumerate(headers, 1):
+        cell = ws.cell(row=COA_EXCEL_HEADER_ROW, column=col_idx, value=h)
+        cell.font = header_font
+        cell.fill = navy_fill
+        cell.alignment = align_center
+        cell.border = thin_border
+    ws.row_dimensions[COA_EXCEL_HEADER_ROW].height = 28
 
     for seq, r in enumerate(preview["rows"], 1):
         key = f"{r['table']}:{r['row']}"
         val = values.get(key, "")
-        cat = r.get("category", "")
+        cat = r.get("category_name_zh") or r.get("category", "")
         item = r.get("item", "")
         method = r.get("method", "")
         sop = r.get("sop", "")
         crit = r.get("criterion", "")
-        row_data = [seq, cat, item, method, sop, crit, val]
-        ws.append(row_data)
-        current_row = ws.max_row
-        for col_idx in range(1, len(headers) + 1):
-            c = ws.cell(row=current_row, column=col_idx)
+        current_row = COA_EXCEL_DATA_START_ROW + seq - 1
+        row_data = [seq, cat, item, method, sop, crit, val, "", ""]
+        for col_idx, cell_val in enumerate(row_data, 1):
+            c = ws.cell(row=current_row, column=col_idx, value=cell_val)
+            c.font = body_font
+            if col_idx == 2:
+                c.fill = cat_fill
             c.border = thin_border
-            c.alignment = align_center if col_idx in (1, 5) else align_left
+            c.alignment = align_center if col_idx in (1, 2, 5, 7, 8) else align_left
+        ws.row_dimensions[current_row].height = 24
 
-    # 列宽自适应调整
-    col_widths = [8, 16, 25, 20, 18, 40, 25]
+    # Footer: Sign-off + Change History (aligned to QC-运营)
+    foot = COA_EXCEL_DATA_START_ROW + len(preview["rows"]) + 1
+    ws.merge_cells(start_row=foot, start_column=1, end_row=foot, end_column=2)
+    ws.merge_cells(start_row=foot, start_column=3, end_row=foot, end_column=4)
+    ws.merge_cells(start_row=foot, start_column=5, end_row=foot, end_column=6)
+    ws.merge_cells(start_row=foot, start_column=7, end_row=foot, end_column=9)
+    ws.cell(foot, 1, "起草人/日期\nAuthor/Date")
+    ws.cell(foot, 5, "QC审核人/日期\nQC Reviewer/Date")
+    for c in range(1, COA_EXCEL_COLS + 1):
+        cell = ws.cell(foot, c)
+        cell.border = thin_border
+        is_lbl = c in {1, 2, 5, 6}
+        cell.font = label_font if is_lbl else body_font
+        if is_lbl:
+            cell.fill = meta_fill
+        cell.alignment = align_center if is_lbl else align_left
+    ws.row_dimensions[foot].height = 30
+
+    ws.merge_cells(start_row=foot + 1, start_column=1, end_row=foot + 1, end_column=2)
+    ws.merge_cells(start_row=foot + 1, start_column=3, end_row=foot + 1, end_column=4)
+    ws.merge_cells(start_row=foot + 1, start_column=5, end_row=foot + 1, end_column=6)
+    ws.merge_cells(start_row=foot + 1, start_column=7, end_row=foot + 1, end_column=9)
+    ws.cell(foot + 1, 1, "QC批准人/日期\nQC Approver/Date")
+    ws.cell(foot + 1, 5, "QA批准人/日期\nQA Approver/Date")
+    for c in range(1, COA_EXCEL_COLS + 1):
+        cell = ws.cell(foot + 1, c)
+        cell.border = thin_border
+        is_lbl = c in {1, 2, 5, 6}
+        cell.font = label_font if is_lbl else body_font
+        if is_lbl:
+            cell.fill = meta_fill
+        cell.alignment = align_center if is_lbl else align_left
+    ws.row_dimensions[foot + 1].height = 30
+
+    ws.merge_cells(start_row=foot + 2, start_column=1, end_row=foot + 2, end_column=2)
+    ws.merge_cells(start_row=foot + 2, start_column=3, end_row=foot + 2, end_column=9)
+    ws.cell(foot + 2, 1, "版本号 / Version")
+    ws.cell(foot + 2, 3, "变更内容 / Change")
+    for c in range(1, COA_EXCEL_COLS + 1):
+        cell = ws.cell(foot + 2, c)
+        cell.border = thin_border
+        cell.font = label_font
+        cell.fill = meta_fill
+        cell.alignment = align_center
+    ws.row_dimensions[foot + 2].height = 22
+
+    ws.merge_cells(start_row=foot + 3, start_column=1, end_row=foot + 3, end_column=2)
+    ws.merge_cells(start_row=foot + 3, start_column=3, end_row=foot + 3, end_column=9)
+    ws.cell(foot + 3, 1, f"{version:02d}")
+    ws.cell(foot + 3, 3, f"放行检验报告（依据：{spec_file}）")
+    for c in range(1, COA_EXCEL_COLS + 1):
+        cell = ws.cell(foot + 3, c)
+        cell.border = thin_border
+        cell.font = body_font
+        cell.alignment = align_center if c <= 2 else align_left
+    ws.row_dimensions[foot + 3].height = 22
+
+    col_widths = [8, 16, 26, 22, 18, 36, 22, 16, 18]
     for i, w in enumerate(col_widths, 1):
         ws.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
+    ws.freeze_panes = f"A{COA_EXCEL_DATA_START_ROW}"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
 
     output = BytesIO()
     wb.save(output)
@@ -207,17 +480,22 @@ def read_coa_excel(spec, preview, sample, version, data):
         expected = openpyxl.load_workbook(BytesIO(render_coa_excel(spec, preview, sample, version, {})))
         try:
             template = expected["质量标准与放行(COA)"]
-            if ws.max_row != template.max_row or ws.max_column != 7:
-                raise WorkflowError("coa_structure", "COA 行列结构已变化，请仅填写放行结果列。")
-            for row in range(1, ws.max_row + 1):
-                for col in range(1, 8 if row == 1 else 7):
+            if ws.max_row != template.max_row or ws.max_column != COA_EXCEL_COLS:
+                raise WorkflowError("coa_structure", "COA 行列结构已变化，请仅填写放行结果、判定及备注列。")
+            # Verify fixed header row (Row 6 cols 1..7) and all specification rows (cols 1..6)
+            for col in range(1, COA_EXCEL_RESULT_COL + 1):
+                if (ws.cell(COA_EXCEL_HEADER_ROW, col).value or "") != (template.cell(COA_EXCEL_HEADER_ROW, col).value or ""):
+                    raise WorkflowError("coa_structure", f"COA 表头第 {col} 列已变化，请使用原模板。")
+            data_end = COA_EXCEL_DATA_START_ROW + len(preview["rows"]) - 1
+            for row in range(COA_EXCEL_DATA_START_ROW, data_end + 1):
+                for col in range(1, COA_EXCEL_RESULT_COL):
                     if (ws.cell(row, col).value or "") != (template.cell(row, col).value or ""):
                         raise WorkflowError("coa_structure", f"COA 第 {row} 行标准内容或顺序已变化，请使用原模板。")
         finally:
             expected.close()
         values = {}
-        for index, criterion in enumerate(preview["rows"], 2):
-            cell = ws.cell(index, 7)
+        for index, criterion in enumerate(preview["rows"], COA_EXCEL_DATA_START_ROW):
+            cell = ws.cell(index, COA_EXCEL_RESULT_COL)
             if cell.data_type in {"f", "e"}:
                 raise WorkflowError("coa_structure", f"第 {index} 行请填写明确结果，不能使用公式或错误值。")
             value = str(cell.value).strip() if cell.value is not None else ""
@@ -384,7 +662,8 @@ def router_for(store, actor_dependency, project_dependency):
     @router.post(route)
     def save_coa(sample_id: str, specification_id: str, command: CoaSave, operator: actor_dependency):
         require(operator, Capability.CONFIRM_FACT)
-        payload = {'coa': [sample_id, specification_id], **command.model_dump(exclude={'idempotency_key'})}
+        payload = {'coa': [sample_id, specification_id],
+                   **command.model_dump(exclude={'idempotency_key'}, exclude_none=True)}
         with store.connect() as conn:
             conn.execute('BEGIN IMMEDIATE')
             sample = sample_for(conn, sample_id)
@@ -411,6 +690,17 @@ def router_for(store, actor_dependency, project_dependency):
                 if submitted != original:
                     raise WorkflowError('coa_source', '待保存结果与上传的 COA 原件不一致。')
                 _check_upload_version(submitted, source_version, existing, version)
+            manufacture = {}
+            if command.docx_source_id:
+                from .coa_workbench import docx_manufacture_evidence, parse_imported_docx
+
+                source = conn.execute('SELECT filename,source FROM coa_sources WHERE id=?', (command.docx_source_id,)).fetchone()
+                if (source is None or not source['filename'].lower().endswith('.docx')
+                        or hashlib.sha256(source['source']).hexdigest() != command.docx_source_id):
+                    raise WorkflowError('coa_source', '找不到可校验的 Word COA 上传原件。')
+                manufacture = docx_manufacture_evidence(parse_imported_docx(source['source'], source['filename']), sample)
+                if manufacture.get("warning"):
+                    raise WorkflowError('coa_manufacture_date', manufacture['warning'], 409)
             changes = {key: value for key, value in submitted.items() if existing.get(key) != value}
             if changes.keys() & existing.keys():
                 require(operator, Capability.CORRECT_RESULT)
@@ -448,7 +738,21 @@ def router_for(store, actor_dependency, project_dependency):
                 revision = bump(conn, project)
                 event(conn, project, sample_id, 'coa_save', operator, '登记放行结果',
                       {'specification_id': specification_id, 'version': version, 'rows': list(changes)})
-            response = {'version': version, 'revision': revision, 'values': existing, 'changed': len(changes)}
+            if manufacture.get("value"):
+                known = conn.execute(
+                    """SELECT 1 FROM workflow_events WHERE project=? AND subject_id=?
+                       AND action='coa_manufacture_confirmed' AND json_extract(detail_json,'$.source_id')=?""",
+                    (project, sample_id, command.docx_source_id),
+                ).fetchone()
+                if not known or not sample['manufacture_date']:
+                    conn.execute('UPDATE sample_entities SET manufacture_date=? WHERE id=?',
+                                 (manufacture['value'], sample_id))
+                    if not changes:
+                        revision = bump(conn, project)
+                    event(conn, project, sample_id, 'coa_manufacture_confirmed', operator, '核对 Word COA 生产日期',
+                          {'source_id': command.docx_source_id, 'specification_id': specification_id, **manufacture})
+            response = {'version': version, 'revision': revision, 'values': existing, 'changed': len(changes),
+                        **({'manufacture_date': manufacture['value']} if manufacture.get('value') else {})}
             remember(conn, project, operator, command.idempotency_key, payload, response)
             return response
 

@@ -225,6 +225,15 @@ def inventory(sheet,observations,summary):
                 role = 'note'
             elif row > last_result and cell.data_type not in {'n','f'} and explicit_annotation(cell.value):
                 role = 'note'
+            elif row > last_result and not re.search(
+                r'(?<![A-Za-z])(?:OOS|OOE)(?![A-Za-z])|无效|作废|偏差|未通过|系统适用性|复测|调查',
+                str(cell.value or ''),
+                re.I,
+            ) and (
+                re.search(r'(?:lower|upper)\s*limit|report\s*result|报告数据|报告结果', str(cell.value or ''), re.I)
+                or re.fullmatch(r'(?:SEC|NR\s*CE|R\s*CE|icIEF|RP-HPLC|RP-UPLC法?|N端|N-terminal.*|UV|pH|Ph|Biological\s*Activity|Protein\s*Content)', str(cell.value or '').strip(), re.I)
+            ):
+                role = 'auxiliary'
             else:
                 role = 'unclassified'
         hidden = sheet.sheet_state != 'visible' or bool(sheet.row_dimensions[row].hidden) or bool(sheet.column_dimensions[cell.column_letter].hidden)
@@ -288,9 +297,10 @@ def inventory(sheet,observations,summary):
         for index,obj in enumerate(objects):
             anchor = getattr(obj.anchor,'_from',None)
             coord = f'{kind}:{index}' + (f'@row{anchor.row+1},col{anchor.col+1}' if anchor else '')
+            is_auto_aux_chart = (kind == 'chart')
             regions.append({'id':digest([sheet.title,coord]),'section':sheet.title,'coordinates':[coord],
-                'hidden':sheet.sheet_state != 'visible','role':'auxiliary' if kind == 'chart' and index in known_charts else 'unclassified',
-                'basis':'chart outside results or cell-empty source chart with explicit result/identity/category/limit references' if kind == 'chart' and index in known_charts else 'embedded object; no OCR performed','revision':1})
+                'hidden':sheet.sheet_state != 'visible','role':'auxiliary' if is_auto_aux_chart else 'unclassified',
+                'basis':'embedded chart object auto-classified as auxiliary (no result cells)' if is_auto_aux_chart else 'embedded object; no OCR performed','revision':1})
     return {**summary,'section':sheet.title,'hidden':sheet.sheet_state != 'visible','regions':regions,
             'physical_nonempty':len(cells)}
 

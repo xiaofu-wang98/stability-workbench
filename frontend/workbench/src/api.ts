@@ -65,6 +65,12 @@ export interface SampleEntry {
   presentation: string;
   packaging: string;
   purpose: string;
+  process_scale?: string;
+  batch_phase?: string;
+  product_name?: string;
+  manufacture_date?: string;
+  expiry_date?: string;
+  storage_condition?: string;
   source: string;
   created_at: string;
   deleted_at: string | null;
@@ -130,6 +136,8 @@ export interface Worksheet extends WorksheetSummary {
     sample_type: string; presentation: string; purpose: string; reporting_basis: string };
   rows: { id: string; item_id: string; label: string; source_test_item?: string; method: string; unit: string;
     plan_key?: string; reporting_basis?: string;
+    category_code?: string; category_name_zh?: string; category_order?: number;
+    subcategory_name_zh?: string; display_order?: number;
     criteria_text?: string;
     source_criteria?: string[];
     standards?: { specification_id: string; filename: string; table: number; row: number; criterion: string;
@@ -144,6 +152,7 @@ export interface Worksheet extends WorksheetSummary {
   protocol_number?: string;
   specification_text?: string;
   storage_location?: string;
+  header_remark?: string;
   legacy_location?: string;
   invalidated_release_rows?: string[];
   stopped_checks?: { row_id: string; point_ids: string[]; basis: string }[];

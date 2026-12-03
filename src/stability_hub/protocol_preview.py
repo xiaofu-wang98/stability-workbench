@@ -73,12 +73,13 @@ def _method_rows(rows, table):
 
 
 def _matrix(rows, table, study, caption):
-    for head_index, header in enumerate(rows[:3]):
+    for _head_index, header in enumerate(rows[:3]):
         columns = [(index, time) for index, value in enumerate(header) if (time := _time(value))]
         if len(columns) >= 2 and re.search(r"考察项目|study items|test items", " ".join(header[:columns[0][0]]), re.I):
             break
     else:
         return None
+    head_index = _head_index
     first = columns[0][0]
     points = [{"column": column + 1, "amount": amount, "unit": unit, "raw": header[column]}
               for column, (amount, unit) in columns]
@@ -101,11 +102,79 @@ def _matrix(rows, table, study, caption):
             "points": points, "items": items, "warnings": warnings}
 
 
+_REPORT_FIELDS = {
+    "batch": r"批号|batch\s*(?:no|number)|lot\.?\s*(?:no|number)",
+    "product_name": r"品名|产品名称|样品名称|(?:product|sample)\s+name",
+    "packaging_spec": r"包装(?:及|与)规格|package\s+and\s+(?:strength|specifications?)",
+    "packaging": r"包装|包材|package|packaging",
+    "strength": r"(?<!及)规格|strength|specifications?",
+    "purpose": r"用途|purpose",
+    "storage_condition": r"储存条件|贮存条件|storage\s+condition",
+    "start_date": r"放样日期|考察开始时间|样品放入时间|placement date|start date",
+    "equipment_name": r"设备名称|equipment name",
+    "equipment_id": r"设备编号|equipment (?:id|no)",
+    "site": r"厂区|facility|site",
+    "condition": r"温度范围|考察条件|temperature range",
+    "study": r"^类别|考察类别|试验类别|study type",
+}
+
+
+def _report_rows(rows, table, section):
+    header = rows[0]
+    columns = {}
+    for i, label in enumerate(header):
+        for key, pattern in _REPORT_FIELDS.items():
+            if re.search(pattern, label, re.I):
+                columns.setdefault(key, i)
+                break
+    if "equipment_name" in columns or "equipment_id" in columns:
+        kind = "equipment"
+    elif {"batch", "storage_condition", "packaging"} <= columns.keys():
+        kind = "reference_standards"
+    elif "batch" in columns and {"packaging_spec", "packaging", "purpose", "product_name"} & columns.keys():
+        kind = "samples"
+        if "product_name" not in columns and columns["batch"] > 0 and not header[0]:
+            columns["product_name"] = 0
+    else:
+        return None, []
+    records = []
+    for index, row in enumerate(rows[1:], 2):
+        values = {key: row[col] for key, col in columns.items() if col < len(row) and row[col]}
+        if values:
+            records.append({
+                **values, "table": table, "row": index, "columns": {k: columns[k] + 1 for k in values},
+                **({"section": section} if kind == "reference_standards" else {}),
+            })
+    return kind, records
+
+
+def _report_metadata(report, paragraphs, conditions):
+    purpose = next((text for text in paragraphs if re.match(r"^考察[^，。\n]{1,90}的稳定性", text)), "")
+    name = re.match(r"^考察(.{1,90}?)的稳定性", purpose)
+    if name:
+        report["product_name"] = name[1].replace("项目", "", 1)
+    purpose_en = next((line for line in purpose.splitlines() if re.match(r"To (?:study|investigate) the stability of ", line, re.I)), "")
+    name_en = re.match(r"To (?:study|investigate) the stability of (.+?)(?:,| including)", purpose_en, re.I)
+    if name_en:
+        report["product_name_en"] = name_en[1].strip()
+    report["conditions"] = conditions
+    report["reference_remark"] = next((
+        text for text in paragraphs if re.match(r"^(?:备注|Note|Remark)[:：]", text, re.I)
+        and re.search(r"参考品|阶段标准品|reference standard", text, re.I)
+    ), "")
+    report["criteria"] = [
+        {"paragraph": i, "text": text} for i, text in enumerate(paragraphs, 1)
+        if re.match(r"^(?:[\d.]+\s*)?(?:判定标准|Criteria)\s*[:：]", text, re.I)
+    ]
+    return report
+
+
 def inspect_protocol(data):
     from .specification_preview import standard_numbers
     document = Document(BytesIO(data))
     batches, conditions, matrices, references = [], [], [], []
     method_rows = []
+    report = {"samples": [], "reference_standards": [], "equipment": []}
     paragraphs = []
     table = 0
     for element in document.iter_inner_content():
@@ -119,12 +188,17 @@ def inspect_protocol(data):
             continue
         header = rows[0]
         method_rows.extend(_method_rows(rows, table))
+        kind, report_rows = _report_rows(rows, table, paragraphs[-1] if paragraphs else "")
+        if kind:
+            report[kind].extend(report_rows)
+        if kind == "samples":
+            report["sample_layout"] = "ip501" if len(header) >= 4 else "fx01"
         for index, text in enumerate(header):
-            if re.search(r"批号|batch\s*no", text, re.I) and not any("储存条件" in h for h in header):
+            if re.search(r"批号|batch\s*no", text, re.I) and kind != "reference_standards" and not any("储存条件" in h for h in header):
                 batches.extend({"table": table, "row": r, "raw": row[index],
                                 "batch": "" if re.search(r"\bTBD\b|待定", row[index], re.I) else row[index]}
                                for r, row in enumerate(rows[1:], 2) if len(row) > index and row[index])
-        if len(header) >= 2 and re.search(r"考察条件|study conditions|conditions and inspection", header[1], re.I):
+        if len(header) >= 2 and re.search(r"考察条件|study conditions|inspection conditions|conditions and inspection", header[1], re.I):
             for row_index, row in enumerate(rows[1:], 2):
                 if len(row) >= 2 and len(kinds := _kinds(row[0])) == 1:
                     tracked = bool(element.rows[row_index - 1]._tr.xpath(".//w:ins|.//w:del"))
@@ -140,7 +214,7 @@ def inspect_protocol(data):
     for index, text in enumerate(paragraphs, 1):
         if len(kinds := _kinds(text)) == 1:
             study = kinds[0]
-        if study and re.match(r"^(?:[\d.]+\s*)?(考察条件|Storage condition)\s*[:：]", text, re.I):
+        if study and re.match(r"^(?:[\d.]+\s*)?(考察条件|Storage condition|Study condition)\s*[:：]", text, re.I):
             conditions.append({"study": study, "text": text, "location": f"正文段落 {index}"})
         if re.search(r"引用放行|refer.*release", text, re.I):
             references.append({"paragraph": index, "text": text})
@@ -162,5 +236,5 @@ def inspect_protocol(data):
         matrix["conditions"] = matching
     table_text = "\n".join(_cell_text(cell) for table in document.tables for row in table.rows for cell in row.cells)
     return {"batches": batches, "matrices": matrices, "release_references": references,
-            "method_rows": method_rows,
+            "method_rows": method_rows, "report": _report_metadata(report, paragraphs, conditions),
             "standard_numbers": standard_numbers("\n".join([*paragraphs, table_text]))}

@@ -2,16 +2,21 @@
 import re
 
 LEGACY_IDENTITY_VERSION = 'v54-identity-1'
-IDENTITY_VERSION = 'v020-identity-2'
-IDENTITY_VERSIONS = {LEGACY_IDENTITY_VERSION, IDENTITY_VERSION}
+V020_IDENTITY_VERSION = 'v020-identity-2'
+IDENTITY_VERSION = 'v032-identity-3'
+IDENTITY_VERSIONS = {LEGACY_IDENTITY_VERSION, V020_IDENTITY_VERSION, IDENTITY_VERSION}
 
 
 def interpret_raw(raw, source=None):
     from .standards import select
     fields = select(raw, raw.fields if source is None else source)
-    return interpret_matrix_fields(fields, raw.location.section,
-        reference_rules=raw.source_value.get('identity_rule_version') in IDENTITY_VERSIONS,
-        explicit_protocol=raw.source_value.get('identity_rule_version') == IDENTITY_VERSION,
+    ver = raw.source_value.get('identity_rule_version')
+    return interpret_matrix_fields(
+        fields,
+        raw.location.section,
+        reference_rules=ver in IDENTITY_VERSIONS,
+        explicit_protocol=ver in {V020_IDENTITY_VERSION, IDENTITY_VERSION},
+        strict_unit_guardrail=ver == IDENTITY_VERSION,
     ) if raw.adapter == 'stability_matrix' else dict(fields)
 
 
@@ -20,7 +25,7 @@ def compact(text):
 
 
 def method_lines(text):
-    """Bilingual method descriptions (Chinese line + English method translation) are equivalent."""
+    """Bilingual method descriptions and explicit pharmacopoeial parent-child pairs are equivalent."""
     merged = re.sub(r'(?<=型)\s*[\r\n]+\s*(?=(?:CE[\s-]*SDS|毛细管))', '', str(text or ''), flags=re.I)
     lines = [v.strip() for v in merged.splitlines() if v.strip()]
     if len(lines) != 2:
@@ -28,20 +33,63 @@ def method_lines(text):
     has_cn = [any('\u4e00' <= ch <= '\u9fff' for ch in line) for line in lines]
     if (has_cn[0] and not has_cn[1]) or (has_cn[1] and not has_cn[0]):
         return lines[:1]
+    from .platform_catalog import are_parent_child_methods
+    child = are_parent_child_methods(lines[0], lines[1])
+    if child:
+        return [child]
     return lines
 
 
-def presentation_lines(text):
-    """Prove unit/container translation equivalence without merging strengths."""
-    lines = [v.strip() for v in str(text).splitlines() if v.strip()]
-    def token(value):
-        value = re.sub(r'\s+', '', value).casefold()
-        value = re.sub(r'(?<=/)(?:bottles?|vials?)\b', '瓶', value)
-        value = re.sub(r'(?<=/)bags?\b', '袋', value)
-        value = value.replace('毫升','ml').replace('毫克','mg')
+def normalize_presentation(text):
+    """Canonicalize presentation spacing and fullwidth punctuation without altering dose or container."""
+    value = str(text or '').strip()
+    if not value or '\n' in value:
         return value
-    if len(lines)>1 and len({token(v) for v in lines})==1:
-        return lines[:1]
+    value = value.replace('（', '(').replace('）', ')').replace('／', '/').replace('　', ' ')
+    value = re.sub(r'[ \t]+', ' ', value)
+    # Remove spaces between numeric dose/volume and unit, and around '/'
+    value = re.sub(r'(?<=\d)\s+(?=(?:m[gl]|μg|ug|ng|kg|IU|U|L)\b)', '', value, flags=re.I)
+    value = re.sub(r'\s*/\s*', '/', value)
+    value = re.sub(r'\(\s*', '(', value)
+    value = re.sub(r'\s*\)', ')', value)
+    return value.strip()
+
+
+def presentation_lines(text):
+    """Prove strict dose/volume + container translation equivalence without merging distinct strengths or containers."""
+    lines = [v.strip() for v in str(text).splitlines() if v.strip()]
+    if len(lines) <= 1:
+        return lines
+
+    def has_cn(value):
+        return any('\u4e00' <= ch <= '\u9fff' for ch in value)
+
+    def canonical_token(value):
+        value = value.replace('（', '(').replace('）', ')').replace('／', '/')
+        value = re.sub(r'\s+', '', value).casefold()
+        value = value.replace('毫升', 'ml').replace('毫克', 'mg').replace('微克', 'μg').replace('微升', 'μl')
+        # When comparing a 2-line CN+EN bilingual presentation (e.g. "0.5 ml/支" vs "0.5ml/vial"),
+        # align single-unit container words so protocol EN typos (vial/syringe/bottle) follow protocol
+        # as-is without blocking the entire sheet, while keeping numeric strength/volume strictly checked.
+        if len(lines) == 2 and any(has_cn(v) for v in lines) and any(not has_cn(v) for v in lines):
+            value = re.sub(
+                r'(?<=/)(?:bottles?|vials?|pre[\s-]*filled\s*syringes?|syringes?|pens?|cartridges?|ampoules?|瓶|支)\b',
+                'unit_container',
+                value,
+            )
+            value = re.sub(r'(?<=/)[瓶支]', 'unit_container', value)
+        else:
+            value = re.sub(r'(?<=/)(?:bottles?|vials?)\b', '瓶', value)
+            value = re.sub(r'(?<=/)(?:pre[\s-]*filled\s*syringes?|syringes?|pens?|cartridges?)\b', '支', value)
+        value = re.sub(r'(?<=/)bags?\b', '袋', value)
+        value = re.sub(r'(?<=/)box(?:es)?\b', '盒', value)
+        return value
+
+    tokens = [canonical_token(v) for v in lines]
+    if len(set(tokens)) == 1:
+        # Prefer Chinese line if bilingual CN+EN pair
+        cn_first = next((v for v in lines if has_cn(v)), lines[0])
+        return [cn_first]
     return lines
 
 
@@ -112,10 +160,42 @@ def appearance_component(parent, criterion):
     return '固体外观' if solid else '复溶液外观'
 
 
+def _strip_redundant_method_parens(name, method):
+    """Strip parenthetical method text ONLY when 100% synonymous with extracted method; preserve modifiers like (cpB酶切)."""
+    if not name:
+        return name
+    cleaned = name.strip()
+    if method:
+        from .platform_catalog import normalize_method_signature
+
+        target_sig = normalize_method_signature(method)
+        target_core = compact(method).removesuffix('法').strip().casefold()
+
+        def _replace(match):
+            inner = match.group(1).strip()
+            if not inner:
+                return match.group(0)
+            # Guardrail: never strip pre-treatment/condition modifiers or multi-part clauses like (cpB酶切) or (cpB酶切，icIEF法)
+            if re.search(r'[，,、;；/+]|酶切|消化|前处理|预处理|去除|标记|变性|非变性|cpb|pngase|trypsin|digest', inner, re.I):
+                return match.group(0)
+            inner_core = compact(inner).removesuffix('法').strip().casefold()
+            inner_sig = normalize_method_signature(inner)
+            if (target_core and inner_core == target_core) or (target_sig and inner_sig == target_sig):
+                return ''
+            return match.group(0)
+
+        cleaned = re.sub(r'\s*[（(]([^()（）]+)[）)]', _replace, cleaned).strip()
+    # Strip redundant trailing English duplicate 'Purity' only when Chinese '纯度' is already present
+    if cleaned.startswith('纯度'):
+        cleaned = re.sub(r'\s*Purity\s*$', '', cleaned, flags=re.I).strip()
+    return cleaned or name.strip()
+
+
 def item_text(parent, criterion, method='', subresult='', result=''):
     """Labels distinguish explicit subresults without importing their acceptance limits."""
     parent = re.sub(r'^\s*\d+[.、．]\s*', '', parent).strip()
     first = parent.splitlines()[0].strip() if parent else ''
+    first = _strip_redundant_method_parens(first, method)
     sub = ''
     labels = [
         (r'\bHMW\b|高分子量', 'HMW'),
@@ -127,6 +207,8 @@ def item_text(parent, criterion, method='', subresult='', result=''):
         (r'碱性(?:峰|组分)|\bBasic\s+Peaks?\b', '碱性峰'),
         (r'主峰\d*的?p[I1l]值.*差值|difference\s+of\s+main\s+peak\s+p[I1l]', '主峰pI差值'),
         (r'主峰等电点|main peak pI', '主峰等电点'),
+        (r'O\s*糖修饰(?:和|与)主峰相关物\s*质|O-glycosylation\s+and\s+main\s+peak[\s-]*related\s+species', 'O糖修饰和主峰相关物质'),
+        (r'主峰相关物\s*质|main\s+peak[\s-]*related\s+species', '主峰相关物质'),
         (r'主峰|main peak', '主峰'),
         (r'其他峰|\bOthers\b', '其他峰'),
         (r'量效关系曲线|dose-dependent\s+curves?', '量效曲线一致性'),
@@ -142,10 +224,8 @@ def item_text(parent, criterion, method='', subresult='', result=''):
     # A compound A/B result must stay compound until explicitly resolved by a human.
     if re.search(r'Group\s*A', criterion, re.I) and re.search(r'Group\s*B', criterion, re.I):
         sub = 'Group A / Group B（组合结果）'
-    elif re.search(r'(?:≥|>=)\s*10\s*[μµu]m', criterion):
-        sub = '≥10μm'
-    elif re.search(r'(?:≥|>=)\s*25\s*[μµu]m', criterion):
-        sub = '≥25μm'
+    elif (particle := re.search(r'(?:≥|>=)\s*(2|5|10|25)\s*[μµu]m', criterion)):
+        sub = f'≥{particle.group(1)}μm'
     elif re.search(r'HGEG|H1-W25|H1-K28|H1-R46|(?<![A-Z])-HG', criterion):
         sub = re.split(r'[:：]', criterion.splitlines()[0])[0].strip()
     if not sub and '图谱一致' in criterion:
@@ -154,13 +234,25 @@ def item_text(parent, criterion, method='', subresult='', result=''):
         sub = '主峰纯度'
     if not sub and subresult:
         sub = appearance_component(first, criterion)
-    if not sub:
-        if '中国申报' in criterion or 'for China' in criterion:
-            sub = '中国申报'
-        elif '美国申报' in criterion or '欧洲申报' in criterion:
-            sub = '美国/欧洲申报'
-    if not sub and subresult and len(purity_labels) <= 1:
+    filing_src = f"{criterion}\n{parent}"
+    has_cn_filing = bool('中国申报' in filing_src or re.search(r'\bfor\s+China\b', filing_src, re.I))
+    has_us_eu_filing = bool('美国申报' in filing_src or '欧洲申报' in filing_src or re.search(r'\bfor\s+(?:United\s+States|US|Europe|EU)\b', filing_src, re.I))
+    filing = '中国申报' if has_cn_filing and not has_us_eu_filing else '美国/欧洲申报' if has_us_eu_filing and not has_cn_filing else ''
+    if not sub and not filing and subresult and len(purity_labels) <= 1:
         first_subresult = next((line.strip() for line in subresult.splitlines() if line.strip()), '')
+        # Strip trailing unit suffix when reading unified 4-column "子检项/单位" cells (e.g. "Monomer / %" or "mOsmol/kg").
+        first_subresult = re.sub(
+            r'\s*/\s*(?:%|％|mg/m[lL]|μg/m[lL]|ug/m[lL]|μg/mg|ug/mg|EU/m[lL]|EU/mg|mOsmol/kg|cfu/10\s*m[lL]|粒/支|个/容器)\s*$',
+            '',
+            first_subresult,
+            flags=re.I,
+        ).strip()
+        if re.fullmatch(
+            r'(?:%|％|mg/m[lL]|μg/m[lL]|ug/m[lL]|μg/mg|ug/mg|EU/m[lL]|EU/mg|mOsmol/kg|cfu/10\s*m[lL]|粒/支|个/容器)',
+            first_subresult,
+            flags=re.I,
+        ):
+            first_subresult = ''
         cleaned_sub = re.sub(r'^[（(]\s*([^）)]+)\s*[）)]', r'\1', first_subresult)
         label = re.split(r'[:：%％（(≤≥<>]', cleaned_sub, maxsplit=1)[0].strip()
         if (re.search(r'[A-Za-z\u4e00-\u9fff]', label)
@@ -185,21 +277,24 @@ def item_text(parent, criterion, method='', subresult='', result=''):
     basis_label = {'CHP': 'ChP', 'EP': 'EP', 'USP': 'USP'}.get(next(iter(basis))) if len(basis) == 1 else ''
     if basis_label and sub.upper() in {'CHP', 'EP', 'USP'}:
         sub = ''
-    parts = [first, compact(method), sub, basis_label]
+    parts = [first, compact(method), sub, filing, basis_label]
     return ' · '.join(dict.fromkeys(p for p in parts if p))
 
 
 def method_text(text, embedded=False):
     text = compact(text)
-    patterns = [(r'NR\s*CE|nrCE|非还原', 'NR CE-SDS'), (r'(?<!N)R\s*CE|(?<!n)rCE|还原', 'R CE-SDS'),
-                (r'SEC(?:-HPLC)?', 'SEC-HPLC'), (r'RP-HPLC', 'RP-HPLC'),
-                (r'RP-UPLC', 'RP-UPLC'), (r'icIEF', 'icIEF'), (r'ELISA', 'ELISA'),
-                (r'Cell based|cAMP', 'Cell based cAMP'), (r'\bUV\b', 'UV')]
+    patterns = [
+        (r'(?<![A-Za-z])NR\s*CE(?![A-Za-z])|(?<![A-Za-z])nrCE(?![A-Za-z])|非还原', 'NR CE-SDS'),
+        (r'(?<![A-Za-z])R\s*CE(?![A-Za-z])|(?<![A-Za-z])rCE(?![A-Za-z])|(?<!非)还原', 'R CE-SDS'),
+        (r'SEC(?:-HPLC)?', 'SEC-HPLC'), (r'RP-HPLC', 'RP-HPLC'),
+        (r'RP-UPLC', 'RP-UPLC'), (r'icIEF', 'icIEF'), (r'ELISA', 'ELISA'),
+        (r'Cell based|cAMP', 'Cell based cAMP'), (r'\bUV\b', 'UV'),
+    ]
     for pattern, value in patterns:
         if re.search(pattern, text, re.I):
             return value
     if embedded:
-        explicit = re.findall(r'[（(]([^()（）]{1,35}法)\s*[）)]', text)
+        explicit = re.findall(r'[（(]\s*([^()（）]{1,35}法)(?:\s*[（(][^()（）]{1,30}[）)])?\s*[）)]', text)
         if len(set(explicit)) == 1:
             return explicit[0].strip().removesuffix('法')
     if not embedded and len(text) <= 60:
@@ -253,7 +348,7 @@ def selected_condition(text):
     return ' · '.join(parts)
 
 
-def interpret_matrix_fields(source, section, *, reference_rules=True, explicit_protocol=True):
+def interpret_matrix_fields(source, section, *, reference_rules=True, explicit_protocol=True, strict_unit_guardrail=True):
     """Raw fields remain exact source strings. This interpretation precedes human corrections."""
     fields = dict(source)
     title = source.get('study_title', '')
@@ -270,10 +365,14 @@ def interpret_matrix_fields(source, section, *, reference_rules=True, explicit_p
     # Alternative identifiers in parentheses are left for explicit identity correction.
     fields['batch'] = batch if re.fullmatch(r'[A-Za-z0-9_-]+', batch) else ''
     study_text = source.get('study', '') or (title + ' ' + section)
-    if re.search(r'[R√✓☑]\s*长期', study_text):
-        fields['study'] = 'long_term'
-    elif re.search(r'[R√✓☑]\s*加速', study_text):
-        fields['study'] = 'accelerated'
+    checked_long = bool(re.search(r'[R√✓☑]\s*长期', study_text))
+    checked_accel = bool(re.search(r'[R√✓☑]\s*加速', study_text))
+    checked_stress = bool(re.search(r'[R√✓☑]\s*(?:强力破坏|应力|影响因素)', study_text))
+    checked_studies = [name for flag, name in ((checked_long, 'long_term'), (checked_accel, 'accelerated'), (checked_stress, 'stress')) if flag]
+    if len(checked_studies) > 1:
+        fields['study'] = ''
+    elif len(checked_studies) == 1:
+        fields['study'] = checked_studies[0]
     elif (re.search(r'强力破坏|应力试验|\bstress\b', study_text, re.I)
           and not re.search(r'长期|加速|long.term|accelerated|[□£]', study_text, re.I)):
         fields['study'] = 'stress'
@@ -305,7 +404,12 @@ def interpret_matrix_fields(source, section, *, reference_rules=True, explicit_p
         fields['method_version'] = version
     # Acceptance units can describe a result, but numeric acceptance limits never become results.
     criterion = source.get('criterion', '')
-    unit = re.search(r'mg/ml|mg/mL|EU/mg|cfu/10\s*ml|mOsmol/kg', criterion, re.I)
-    fields['unit'] = unit.group() if unit else '%' if '%' in criterion or '％' in criterion else ''
-    fields['presentation'] = str(source.get('presentation','')).strip()
+    criterion_for_unit = (
+        re.sub(r'[（(][^）)]*\b(?:Cl|CI|P)\s*=\s*\d+(?:\.\d+)?\s*%[^）)]*[）)]', '', criterion, flags=re.I)
+        if strict_unit_guardrail
+        else criterion
+    )
+    unit = re.search(r'mg/ml|mg/mL|EU/mg|cfu/10\s*ml|mOsmol/kg', criterion_for_unit, re.I)
+    fields['unit'] = unit.group() if unit else '%' if '%' in criterion_for_unit or '％' in criterion_for_unit else ''
+    fields['presentation'] = normalize_presentation(source.get('presentation', ''))
     return fields

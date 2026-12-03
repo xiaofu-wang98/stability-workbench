@@ -230,7 +230,7 @@ def test_scenario_c_coa_roundtrip_and_0m_binding(tmp_path):
     assert excel_download.status_code == 200
     wb = openpyxl.load_workbook(BytesIO(excel_download.content))
     ws = wb["质量标准与放行(COA)"]
-    ws.cell(row=2, column=7).value = "96.80%"  # 填入单体放行值
+    ws.cell(row=7, column=7).value = "96.80%"  # 填入单体放行值
     excel_buf = BytesIO()
     wb.save(excel_buf)
 
@@ -338,9 +338,9 @@ def test_scenario_d_worksheet_template_roundtrip_and_conflict(tmp_path):
     blank = export(filled=False)
     assert preview(blank).json()['changes'] == []
 
-    # 2. 在导出模板中填写 1 格 (D6: 2.10)
+    # 2. 在导出模板中填写 1 格 (F6: 2.10)
     wb = openpyxl.load_workbook(BytesIO(blank))
-    wb.active['D6'] = '2.10'
+    wb.active['F6'] = '2.10'
     filled_buf = BytesIO()
     wb.save(filled_buf)
     filled = filled_buf.getvalue()
@@ -357,14 +357,14 @@ def test_scenario_d_worksheet_template_roundtrip_and_conflict(tmp_path):
     # 5. 网页修改后旧表回传触发 conflict 拦截
     baseline = export(filled=True)
     updated = openpyxl.load_workbook(BytesIO(baseline))
-    updated.active['D6'] = '2.20'
+    updated.active['F6'] = '2.20'
     up_buf = BytesIO()
     updated.save(up_buf)
     corrected = commit(preview(up_buf.getvalue()).json(), 'updated')['result_version_ids'][0]
     assert corrected != initial
 
     competing_wb = openpyxl.load_workbook(BytesIO(baseline))
-    competing_wb.active['D6'] = '2.30'
+    competing_wb.active['F6'] = '2.30'
     comp_buf = BytesIO()
     competing_wb.save(comp_buf)
     competing = preview(comp_buf.getvalue()).json()

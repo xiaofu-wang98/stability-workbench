@@ -183,9 +183,9 @@ def test_coa_word_round_trip_and_version_guard(tmp_path):
         assert "质量标准与放行(COA)" in wb.sheetnames
         assert "_stability_coa" in wb.sheetnames
         ws = wb["质量标准与放行(COA)"]
-        assert ws.cell(row=1, column=7).value == "00017 (放行结果)"
+        assert ws.cell(row=6, column=7).value == "00017 (放行结果)"
         # Fill release value in excel
-        ws.cell(row=2, column=7).value = "98.50%"
+        ws.cell(row=7, column=7).value = "98.50%"
         excel_buf = BytesIO()
         wb.save(excel_buf)
         excel_filled = excel_buf.getvalue()

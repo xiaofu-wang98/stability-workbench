@@ -17,8 +17,8 @@ from pydantic import Field
 from .business_worksheets import CellChange, SaveWorksheet, WorksheetMutation
 from .models import Model, digest
 from .permissions import Capability, require
-from .stability_summary import (TEMPLATE_VERSION, TITLE, controlled_block, freeze_worksheet_table, visible_rows,
-                                write_controlled_workbook, write_summary)
+from .stability_summary import (MATRIX_FIXED_COLS, TEMPLATE_VERSION, TITLE, controlled_block, freeze_worksheet_table,
+                                visible_rows, write_controlled_workbook, write_summary)
 from .workflow_common import WorkflowError, encoded, project_row, remember, replay, uid
 
 
@@ -32,6 +32,7 @@ class WorkbookCommit(WorksheetMutation):
 class ControlledWorkbook(Model):
     base_revision: int = Field(ge=0)
     sheet_ids: tuple[str, ...] = Field(min_length=1, max_length=120)
+    include_comparability_sheet: bool = False
 
 
 def identify_book(book):
@@ -55,9 +56,9 @@ def read_values(data, book, summary):
         raise WorkflowError("worksheet_file_structure", "找不到稳定性研究表工作页。")
     sheet = book[TITLE]
     expected = visible_rows(summary)
-    width = max(8, len(summary["points"]) + 2)
+    width = max(8, len(summary["points"]) + MATRIX_FIXED_COLS)
     if (sheet.max_row > len(expected) or sheet.max_column > width
-            or sheet.max_row < len(expected) or sheet.max_column < len(summary["points"]) + 2):
+            or sheet.max_row < len(expected) or sheet.max_column < len(summary["points"]) + MATRIX_FIXED_COLS):
         raise WorkflowError("worksheet_file_structure", "工作表行列数量已变化，请核对检项和月份。", 409)
     cached = None
     try:
@@ -65,7 +66,7 @@ def read_values(data, book, summary):
         for r, row in enumerate(expected, 1):
             for c in range(1, width + 1):
                 cell = sheet.cell(r, c)
-                if r <= 5 or c <= 2 or c > len(summary["points"]) + 2:
+                if r <= 5 or c <= MATRIX_FIXED_COLS or c > len(summary["points"]) + MATRIX_FIXED_COLS:
                     text = row[c - 1] if c <= len(row) else ""
                     if cell.data_type == "f" or (cell.value if cell.value is not None else "") != text:
                         raise WorkflowError("worksheet_file_structure",
@@ -86,7 +87,7 @@ def read_values(data, book, summary):
                 if isinstance(value, (int, float)) and "%" in cell.number_format:
                     from decimal import Decimal
                     value = format(Decimal(str(value)) * 100, "f") + "%"
-                values.append((r - 6, c - 3, str(value).strip()))
+                values.append((r - 6, c - MATRIX_FIXED_COLS - 1, str(value).strip()))
         return values
     finally:
         if cached:
@@ -130,7 +131,7 @@ def diff_values(sheet, summary, values, *, verified_baseline, invalidated):
             status = "conflict"
         else:
             status = "correction" if adopted else "new"
-        changes.append({"coordinate": f"{get_column_letter(c + 3)}{r + 6}", "row_id": target[0], "point_id": target[1],
+        changes.append({"coordinate": f"{get_column_letter(c + MATRIX_FIXED_COLS + 1)}{r + 6}", "row_id": target[0], "point_id": target[1],
                         "item": rows[target[0]]["label"], "timepoint": points[target[1]]["label"],
                         "current": cell.get("raw", ""), "value": value, "status": status,
                         "expected_version_id": adopted, "latest_version_id": latest,
@@ -215,26 +216,71 @@ def router_for(store, worksheets, actor_dependency):
                 if sheet["project"] != config["project"]:
                     raise WorkflowError("controlled_scope", "所选研究表不属于当前项目。")
                 identity = sheet["identity"]
+                if not identity.get("orientation") and not (sheet.get("layout") or {}).get("display_orientation"):
+                    sec_row = conn.execute(
+                        """SELECT json_extract(cand.raw_json, '$.location.section') AS section
+                           FROM business_worksheet_slots slot
+                           JOIN workflow_versions ver ON ver.slot_id = slot.slot_id
+                           JOIN workflow_candidates cand ON cand.id = ver.candidate_id
+                           WHERE slot.sheet_id = ? AND json_extract(cand.raw_json, '$.location.section') IS NOT NULL
+                           LIMIT 1""",
+                        (sheet_id,),
+                    ).fetchone()
+                    if sec_row and sec_row["section"]:
+                        from .business_worksheets import infer_orientation_from_text
+                        inferred = infer_orientation_from_text(sec_row["section"])
+                        if inferred:
+                            sheet = {**sheet, "layout": {**(sheet.get("layout") or {}), "display_orientation": inferred}}
                 condition = controlled_block(sheet)
                 key = (identity["sample_type"], identity["purpose"], condition["condition"])
                 group = groups.setdefault(key, {"sample_type": identity["sample_type"], "condition": key[2], "blocks": []})
                 group["blocks"].append(condition)
             project = config["project"]
+        from .delivery_center import build_download_filename
+        from .business_worksheets import STUDY_ZH_LABELS, infer_orientation_from_text
+
         export_id = uid("export")
-        snapshot = {"project": project, "revision": command.base_revision, "format": "controlled_workbook",
-                    "worksheet_ids": command.sheet_ids, "groups": list(groups.values())}
+        group_list = list(groups.values())
+        batches = list(dict.fromkeys(
+            blk.get("batch", "") for g in group_list for blk in g.get("blocks", []) if blk.get("batch")
+        ))
+        sample_types = list(dict.fromkeys(g.get("sample_type", "") for g in group_list if g.get("sample_type")))
+        conds = list(dict.fromkeys(g.get("condition", "") for g in group_list if g.get("condition")))
+        scope_tag = "".join(sample_types[:2]) if len(sample_types) <= 2 else "多材料"
+        if len(conds) == 1:
+            scope_tag = (scope_tag + "_" if scope_tag else "") + conds[0]
+        download_filename = build_download_filename(
+            project, "controlled", batches=batches, scope_tag=scope_tag, ext="xlsx"
+        )
+        snapshot = {
+            "project": project,
+            "revision": command.base_revision,
+            "format": "controlled_workbook",
+            "delivery_kind": "controlled",
+            "worksheet_ids": command.sheet_ids,
+            "batches": batches,
+            "include_comparability_sheet": command.include_comparability_sheet,
+            "download_filename": download_filename,
+            "reuse_params": {
+                "kind": "controlled",
+                "project": project,
+                "sheet_ids": list(command.sheet_ids),
+                "include_comparability_sheet": command.include_comparability_sheet,
+            },
+            "groups": group_list,
+        }
         snapshot["snapshot_id"] = digest(snapshot)
         folder = store.home / "workflow-exports" / export_id
         folder.mkdir(parents=True)
         path = folder / "controlled-workbook.xlsx"
-        if write_controlled_workbook(path, snapshot["groups"]):
+        if write_controlled_workbook(path, snapshot["groups"], include_comparability_sheet=command.include_comparability_sheet):
             raise WorkflowError("verification_failed", "受控汇总表反读失败。", 409)
         (folder / "snapshot.json").write_text(encoded(snapshot), encoding="utf-8")
         sha = hashlib.sha256(path.read_bytes()).hexdigest()
         with store.connect() as conn:
             conn.execute("INSERT INTO workflow_exports(id,project,revision,path,sha256,snapshot_json,created_by) VALUES (?,?,?,?,?,?,?)",
                          (export_id, project, command.base_revision, str(path), sha, encoded(snapshot), operator.id))
-        return {"download_url": "/api/v1/exports/" + export_id + "/file"}
+        return {"export_id": export_id, "download_url": "/api/v1/exports/" + export_id + "/file", "download_filename": download_filename}
 
     def inspect(conn, data, actor, expected_sheet=None):
         book = open_book(data)

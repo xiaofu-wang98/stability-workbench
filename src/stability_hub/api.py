@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 from zipfile import BadZipFile
 
-from fastapi import Depends, FastAPI, File, Form, Header, Query, Request, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, Header, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
@@ -354,6 +354,10 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
         selection_id: Annotated[str, Query(min_length=64, max_length=64)],
         point_ids: Annotated[list[str] | None, Query(max_length=120)] = None,
         scan_id: Annotated[str | None, Query(pattern=r'^[a-f0-9]{64}$')] = None,
+        format: Annotated[Literal["xlsx", "docx"], Query()] = "xlsx",
+        language: Annotated[Literal["zh", "en", "bilingual"], Query()] = "bilingual",
+        stability_summary: Annotated[str, Query(max_length=4000)] = "",
+        document_version: Annotated[str, Query(max_length=20)] = "",
     ):
         from .worksheet_confirmation import create_confirmation
         require(operator, Capability.EXPORT)
@@ -361,8 +365,19 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
         if scan_id:
             ocr.original(scan_id)
             attachment = {'id': scan_id, 'filename': ocr.filename(scan_id)}
-        return create_confirmation(worksheets, sheet_id, revision, selection_id, operator,
-                                   point_ids=point_ids, attachment=attachment)
+        return create_confirmation(
+            worksheets,
+            sheet_id,
+            revision,
+            selection_id,
+            operator,
+            point_ids=point_ids,
+            attachment=attachment,
+            file_format=format,
+            language=language,
+            stability_summary=stability_summary,
+            document_version=document_version,
+        )
 
     @app.get('/api/v1/previews/{preview_id}/file')
     def upload_original(preview_id: str,operator: ActorDependency):
@@ -400,7 +415,8 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
                               category: str = "", focus: str = "", offset: int = Query(0, ge=0),
                               limit: int | None = Query(None, ge=1, le=100)):
         require(operator, Capability.VIEW)
-        from .review_tasks import blocker_cards, blocker_category, blocker_index, blocker_summary, build_action_groups, current_review
+        from .review_tasks import (blocker_cards, blocker_category, blocker_index, blocker_summary,
+                                   build_action_groups, build_bulk_identity_groups, build_task_cards, current_review)
         with store.read() as conn:
             upload = workflow._upload(conn, preview_id)
             preview, sheets, flights, tasks, _ = current_review(workflow, conn, upload, operator, _shared=True)
@@ -412,14 +428,17 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
             selected = [ref for ref, matching in index.items() if
                         (limit is None or not ref.startswith("not_received")) and
                         (not category or any(blocker_category(ref, task) == category for task in matching))]
+            # Blockers and task cards are different lists; each keeps its own page
+            # position so a focus hit in one can never shift the other.
+            blocker_offset = offset
             if focus and limit:
                 position = next((i for i, ref in enumerate(selected)
                                  if ref.partition(":")[2] == focus or any(task.id == focus for task in index[ref])), None)
                 if position is not None:
-                    offset = (position // limit) * limit
-            if limit and offset and offset >= len(selected):
-                offset = (max(len(selected) - 1, 0) // limit) * limit
-            references = selected[offset:offset + limit] if limit is not None else selected
+                    blocker_offset = (position // limit) * limit
+            if limit and blocker_offset and blocker_offset >= len(selected):
+                blocker_offset = (max(len(selected) - 1, 0) // limit) * limit
+            references = selected[blocker_offset:blocker_offset + limit] if limit is not None else selected
             active_tasks = {task.id for ref, matching in index.items() if not ref.startswith("not_received") for task in matching}
             manual = [
                 {'id': task.id, 'detail': task.detail, 'fields': task.fields, 'evidence': task.evidence,
@@ -431,7 +450,9 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
                 and (task.code == 'identity' or ('manual' in task.actions
                      and all('issue_id' in member for member in task.members)))
             ]
-            groups = build_action_groups(tasks, sheets, section, preview)
+            task_cards = build_task_cards(conn, upload, preview, flight, sheets, tasks, index=index)
+            groups = build_action_groups(tasks, sheets, section, preview, task_cards=task_cards)
+            bulk_identity_groups = build_bulk_identity_groups(tasks, section, preview)
             members = {task.id: [m["candidate_id"] for m in task.members if "candidate_id" in m]
                        for task in tasks if task.section == section}
             batch_members = {g.group_id: list(dict.fromkeys(cid for tid in g.scope.task_ids for cid in members.get(tid, ())))
@@ -442,10 +463,26 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
                     AND u.action='undo_review_batch'
                     AND json_extract(u.detail_json,'$.batch_id')=json_extract(b.detail_json,'$.batch_id'))
                 ORDER BY b.sequence DESC LIMIT 1""", (preview_id, section)).fetchone()
-            return {'groups': groups, 'manual': manual, 'batch_members': batch_members,
+            filtered_cards = [card for card in task_cards if card.get("category") == category] if category else task_cards
+            task_cards_total = len(filtered_cards)
+            card_offset = offset
+            if focus and limit:
+                pos = next((i for i, card in enumerate(filtered_cards)
+                            if card["task_id"] == focus or any(m.get("candidate_id") == focus for m in card.get("members", []))), None)
+                if pos is not None:
+                    card_offset = (pos // limit) * limit
+            if limit and card_offset and card_offset >= len(filtered_cards):
+                card_offset = (max(len(filtered_cards) - 1, 0) // limit) * limit
+            paged_cards = filtered_cards[card_offset:card_offset + limit] if limit is not None else filtered_cards
+
+            # 'offset' stays the task-card page position consumed by the workbench;
+            # blockers report their own position explicitly.
+            return {'groups': groups, 'bulk_identity_groups': bulk_identity_groups, 'manual': manual, 'batch_members': batch_members,
                     'base_revision': flight.base_revision, 'undo_batch_id': undo[0] if undo and flight.state != 'committed' else None,
-                    'summary': summary, 'total': len(selected), 'offset': offset,
-                    'blockers': blocker_cards(conn, upload, preview, flight, sheets, tasks, index=index, references=references)}
+                    'summary': summary, 'total': len(selected), 'offset': card_offset,
+                    'blockers_offset': blocker_offset, 'task_cards_offset': card_offset,
+                    'blockers': blocker_cards(conn, upload, preview, flight, sheets, tasks, index=index, references=references),
+                    'task_cards': paged_cards, 'task_cards_total': task_cards_total}
 
     @app.post('/api/v1/previews/{preview_id}/v5/tasks/preview')
     def source_task_preview(preview_id: str,command: TaskBatchScope,operator: ActorDependency):
@@ -840,8 +877,9 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
         from .specification_preview import inspect_specification
         try:
             data = file.file.read(20 * 1024 * 1024 + 1)
-            if len(data) > 20 * 1024 * 1024 or Path(file.filename or '').suffix.lower() != '.docx':
-                raise WorkflowError('invalid_document', '请选择不超过20MB的Word质量标准。')
+            suffix = Path(file.filename or '').suffix.lower()
+            if len(data) > 20 * 1024 * 1024 or suffix not in {'.docx', '.xlsx'}:
+                raise WorkflowError('invalid_document', '请选择不超过20MB的Word或Excel质量标准（.docx / .xlsx）。')
             preview = inspect_specification(data, file.filename or "")
             if not preview['rows']:
                 raise WorkflowError('specification_table_missing', '未识别到质量标准表。')
@@ -855,7 +893,7 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
         except WorkflowError:
             raise
         except (BadZipFile, KeyError, ValueError, XMLSyntaxError) as exc:
-            raise WorkflowError('invalid_document', '无法读取Word质量标准。') from exc
+            raise WorkflowError('invalid_document', '无法读取质量标准文件，请核对文件格式。') from exc
         finally:
             file.file.close()
 
@@ -959,7 +997,10 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
         source_hash = json.loads(row['preview_json']).get('scan_id', specification_id)
         if hashlib.sha256(row['source']).hexdigest() != source_hash:
             raise WorkflowError('source_integrity', '质量标准原件校验失败。', 409)
-        media_type = 'application/pdf' if source_hash != specification_id else 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        if str(row['filename']).lower().endswith('.xlsx'):
+            media_type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        else:
+            media_type = 'application/pdf' if source_hash != specification_id else 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
         return Response(row['source'], media_type=media_type,
                         headers={'Content-Disposition': "attachment; filename*=UTF-8''" + quote(row['filename'], safe='')})
 
@@ -1165,30 +1206,103 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
         with store.read() as conn:
             upload = workflow._upload(conn, preview_id)
             result = workflow._preview(conn, upload, operator, fresh=True)
-            physical = coverage(conn, upload) if result.sheet_confirmation_required else []
-            sections = [sheet["section"] for sheet in physical]
-            if section is not None and section not in sections:
-                raise WorkflowError("unknown_sheet", "链接中的工作表已无法定位，请重新选择工作表。", 404)
-            selected = section if section is not None else next(iter(sections), None)
-            view = None
-            if selected is not None:
-                from .review_tasks import enrich_sheet_preflight
-                view = preflight(workflow, conn, upload, selected, operator, preview=result, sheets=physical)[0]
-                view = enrich_sheet_preflight(conn, upload, result, view, physical_sheets=physical)
             if result.sheet_confirmation_required:
+                from .review_tasks import current_review, enrich_sheet_preflight
+                preview, physical_sheets, flights, tasks, _ = current_review(workflow, conn, upload, operator, _shared=True)
+                result = preview
+                physical = physical_sheets
+                sections = [sheet["section"] for sheet in physical]
+                if section is not None and section not in sections:
+                    raise WorkflowError("unknown_sheet", "链接中的工作表已无法定位，请重新选择工作表。", 404)
+                selected = section if section is not None else next(iter(sections), None)
+                flight = next((f for f in flights if f.section == selected), None)
+                view = enrich_sheet_preflight(conn, upload, result, flight, physical_sheets=physical) if flight else None
+                all_candidates = result.candidates
                 result = result.model_copy(update={"candidates": tuple(
                     candidate for candidate in result.candidates if candidate.location.section == selected)})
+
+                section_statuses = []
+                flight_by_sec = {f.section: f for f in flights}
+                from .review_tasks import blocker_index, blocker_summary
+                for s in sections:
+                    f = flight_by_sec.get(s)
+                    c_count = sum(1 for c in all_candidates if c.location.section == s)
+                    if f is None:
+                        sec_state = "empty"
+                        unresolved = 0
+                    elif f.state == "committed":
+                        sec_state = "committed"
+                        unresolved = 0
+                    else:
+                        # Real decisions only: a not_received receipt placeholder is
+                        # a save step, not a source question awaiting review.
+                        unresolved = blocker_summary(blocker_index(f, tasks))["tasks"]
+                        sec_state = ("not_received" if any(u == "not_received" or u.startswith("not_received:")
+                                                           for u in f.unresolved) else f.state)
+                    section_statuses.append({
+                        "section": s,
+                        "state": sec_state,
+                        "unresolved_count": unresolved,
+                        "candidate_count": c_count,
+                    })
+            else:
+                sections = []
+                selected = None
+                view = None
+                section_statuses = []
+
             receipt = None
             if view and view.state == "committed":
                 row = conn.execute("""SELECT detail_json FROM workflow_events WHERE subject_id=? AND action='confirm_sheet'
                     AND json_extract(detail_json,'$.section')=? ORDER BY sequence DESC LIMIT 1""",
                     (preview_id, selected)).fetchone()
                 receipt = json.loads(row[0]) if row else None
+
             return {"preview": result, "sections": sections, "section": selected, "commit_receipt": receipt,
-                    "preflight": view.model_dump(mode="json") if view else None}
+                    "preflight": view.model_dump(mode="json") if view else None,
+                    "section_statuses": section_statuses}
+
+    from .v5_contracts import CommittedMetadataUpdate, SyncWorksheetsRequest
+
+    @app.get('/api/v1/previews/{preview_id}/sheet-matrix')
+    def preview_sheet_matrix(preview_id: str, operator: ActorDependency, section: str | None = None):
+        require(operator, Capability.VIEW)
+        from .import_matrix_view import build_sheet_matrix_view
+        from .review_tasks import build_task_cards, current_review, enrich_sheet_preflight
+        with store.read() as conn:
+            upload = workflow._upload(conn, preview_id)
+            result = workflow._preview(conn, upload, operator, fresh=True)
+            if result.sheet_confirmation_required:
+                preview, physical_sheets, flights, tasks, _ = current_review(workflow, conn, upload, operator, _shared=True)
+                sections = [s["section"] for s in physical_sheets]
+                selected = section if section is not None else next(iter(sections), None)
+                if not selected or selected not in sections:
+                    raise WorkflowError("unknown_sheet", "链接中的工作表已无法定位，请重新选择工作表。", 404)
+                flight = next((f for f in flights if f.section == selected), None)
+                view = enrich_sheet_preflight(conn, upload, preview, flight, physical_sheets=physical_sheets) if flight else None
+                task_cards = build_task_cards(conn, upload, preview, flight, physical_sheets, tasks) if flight and flight.state != "committed" else []
+                return build_sheet_matrix_view(
+                    conn, workflow, upload, preview, selected, preflight=view, task_cards=task_cards
+                )
+            selected = section or (result.candidates[0].location.section if result.candidates else "")
+            return build_sheet_matrix_view(conn, workflow, upload, result, selected)
+
+    @app.post('/api/v1/previews/{preview_id}/v5/committed-metadata')
+    def update_committed_metadata(preview_id: str, command: CommittedMetadataUpdate, operator: ActorDependency):
+        require(operator, Capability.CONFIRM_FACT)
+        from .import_matrix_view import update_committed_sheet_metadata
+        with store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            upload = workflow._upload(conn, preview_id)
+            return update_committed_sheet_metadata(conn, upload, command, operator)
 
     @app.post('/api/v1/previews/{preview_id}/sync-worksheets')
-    def sync_confirmed_worksheets(preview_id: str, operator: ActorDependency, section: str | None = None):
+    def sync_confirmed_worksheets(
+        preview_id: str,
+        operator: ActorDependency,
+        section: str | None = None,
+        command: SyncWorksheetsRequest | None = Body(default=None),
+    ):
         require(operator, Capability.CONFIRM_FACT)
         from .worksheet_seed import provision_from_results
         with store.connect() as conn:
@@ -1200,15 +1314,31 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
                 (upload["project"], preview_id, section, section))
             ids = [version_id for row in rows for version_id in
                    json.loads(row["detail_json"]).get("result_version_ids", [])]
-            return {"worksheet_sync": provision_from_results(conn, worksheets, upload["project"], ids, operator)}
+            stages = command.material_stages if command else None
+            scales = command.process_scales if command else None
+            phases = command.batch_phases if command else None
+            return {
+                "worksheet_sync": provision_from_results(
+                    conn,
+                    worksheets,
+                    upload["project"],
+                    ids,
+                    operator,
+                    material_stages=stages,
+                    process_scales=scales,
+                    batch_phases=phases,
+                )
+            }
 
     @app.get('/api/v1/previews/{preview_id}/worksheets')
     def worksheets_for_import(preview_id: str, operator: ActorDependency, section: str | None = None):
         require(operator, Capability.VIEW)
+        from .business_worksheets import clean_placeholder, format_worksheet_display_name, infer_orientation_from_text
         with store.read() as conn:
             workflow._upload(conn, preview_id)
-            return [dict(row) for row in conn.execute(
-                """SELECT DISTINCT sheet.id, sheet.name
+            rows = conn.execute(
+                """SELECT DISTINCT sheet.id, sheet.name, sheet.identity_json, sheet.layout_json,
+                          sheet.sample_id, sample.material_stage, sample.process_scale, sample.batch_phase
                    FROM workflow_candidates candidate
                    LEFT JOIN workflow_events receipt ON receipt.subject_id = candidate.id
                        AND receipt.project = candidate.project AND receipt.action = 'repeat_source_reference'
@@ -1217,10 +1347,45 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
                    JOIN business_worksheet_slots slot ON slot.slot_id = version.slot_id
                    JOIN business_worksheets sheet ON sheet.id = slot.sheet_id AND sheet.project = version.project
                      AND sheet.deleted_at IS NULL
+                   LEFT JOIN sample_entities sample ON sample.id = sheet.sample_id AND sample.deleted_at IS NULL
                    WHERE candidate.upload_id = ? AND candidate.lifecycle = 'submitted'
                      AND (? IS NULL OR json_extract(candidate.raw_json, '$.location.section') = ?)
                    ORDER BY sheet.name, sheet.id""", (preview_id, section, section),
-            )]
+            ).fetchall()
+            out = []
+            for r in rows:
+                ident = json.loads(r["identity_json"]) if r["identity_json"] else {}
+                layout = json.loads(r["layout_json"]) if r["layout_json"] else {}
+                header_meta = layout.get("header_metadata") or {}
+                orient = ident.get("orientation") or layout.get("display_orientation") or infer_orientation_from_text(
+                    ident.get("condition", ""), section or ""
+                )
+                raw_name = r["name"] or ""
+                friendly = (
+                    format_worksheet_display_name(
+                        ident.get("batch", ""),
+                        sample_type=ident.get("sample_type", ""),
+                        study=ident.get("study", ""),
+                        condition=ident.get("condition", ""),
+                        orientation=orient,
+                        study_id=header_meta.get("protocol_number") or clean_placeholder(ident.get("study_id")),
+                        presentation=header_meta.get("specification_text") or clean_placeholder(ident.get("presentation")),
+                    )
+                    if ("原文未注明@" in raw_name or not raw_name)
+                    else raw_name
+                )
+                out.append({
+                    "id": r["id"],
+                    "name": friendly,
+                    "batch": ident.get("batch", ""),
+                    "condition": ident.get("condition", ""),
+                    "orientation": orient,
+                    "sample_id": r["sample_id"],
+                    "material_stage": r["material_stage"] or "",
+                    "process_scale": r["process_scale"] or "",
+                    "batch_phase": r["batch_phase"] or "",
+                })
+            return out
 
     @app.patch("/api/v1/previews/{preview_id}/mapping", response_model=MutationResult)
     def map_items(preview_id: str, command: CandidateMapping, operator: ActorDependency):
@@ -1336,9 +1501,28 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
 
     @app.get("/api/v1/exports/{export_id}/file")
     def download(export_id: str, operator: ActorDependency):
+        from urllib.parse import quote
         path = exports.download(export_id, actor=operator)
-        return FileResponse(path, filename=path.name,
-                            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        download_name = path.name
+        with store.read() as conn:
+            row = conn.execute("SELECT snapshot_json FROM workflow_exports WHERE id=?", (export_id,)).fetchone()
+            if row and row["snapshot_json"]:
+                snap = json.loads(row["snapshot_json"])
+                if snap.get("download_filename"):
+                    download_name = snap["download_filename"]
+        suffix = path.suffix.lower()
+        media = (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            if suffix == ".docx"
+            else "application/zip"
+            if suffix == ".zip"
+            else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+        return FileResponse(
+            path,
+            media_type=media,
+            headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(download_name, safe="")},
+        )
 
     @app.get('/api/v1/exports/{export_id}/image')
     def download_image(export_id: str,operator: ActorDependency):
@@ -1392,6 +1576,12 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
         with store.read() as conn:
             return compare(conn,project,study_id,query)
 
+    @app.post('/api/v1/reports/stability-preview')
+    def stability_report_preview(command: ReportRequest, operator: ActorDependency):
+        from .study_reports import preview_stability_report
+
+        return preview_stability_report(workflow, command, operator)
+
     @app.post('/api/v1/reports')
     def report_export(command: ReportRequest, operator: ActorDependency):
         from .study_reports import create_report
@@ -1402,37 +1592,326 @@ def create_app(store, configs, actor: Actor, *, api_token=None, frontend=None, w
 
     @app.get('/api/v1/reports/{export_id}/file')
     def report_download(export_id: str, operator: ActorDependency):
-        path = exports.download(export_id,actor=operator)
+        from urllib.parse import quote
+        from .delivery_center import enrich_delivery_history_row
+        path = exports.download(export_id, actor=operator)
         if path.name != 'report.zip':
-            raise WorkflowError('report_not_found','不是报告导出。',404)
-        return FileResponse(path,filename='report.zip',media_type='application/zip')
+            raise WorkflowError('report_not_found', '不是报告导出。', 404)
+        download_name = 'report.zip'
+        with store.read() as conn:
+            row = conn.execute('SELECT * FROM workflow_exports WHERE id=?', (export_id,)).fetchone()
+            if row:
+                enriched = enrich_delivery_history_row(row)
+                if enriched.get('download_filename'):
+                    download_name = enriched['download_filename']
+                    if not download_name.lower().endswith('.zip'):
+                        download_name = Path(download_name).with_suffix('.zip').name
+        return FileResponse(
+            path,
+            media_type='application/zip',
+            headers={'Content-Disposition': "attachment; filename*=UTF-8''" + quote(download_name, safe='')},
+        )
 
     @app.get('/api/v1/reports/{export_id}/word')
     def report_word(export_id: str, operator: ActorDependency):
-        path = exports.download(export_id,actor=operator)
+        from urllib.parse import quote
+        from .delivery_center import enrich_delivery_history_row
+        path = exports.download(export_id, actor=operator)
         if path.name != 'report.zip':
-            raise WorkflowError('report_not_found','不是报告导出。',404)
+            raise WorkflowError('report_not_found', '不是报告导出。', 404)
         from zipfile import ZipFile
         with ZipFile(path) as package:
             content = package.read('report.docx')
-        return Response(content,media_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-                        headers={'Content-Disposition':'attachment; filename="report.docx"'})
+        download_name = 'report.docx'
+        with store.read() as conn:
+            row = conn.execute('SELECT * FROM workflow_exports WHERE id=?', (export_id,)).fetchone()
+            if row:
+                enriched = enrich_delivery_history_row(row)
+                if enriched.get('download_filename'):
+                    download_name = Path(enriched['download_filename']).with_suffix('.docx').name
+        return Response(
+            content,
+            media_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            headers={'Content-Disposition': "attachment; filename*=UTF-8''" + quote(download_name, safe='')},
+        )
+
+    @app.get('/api/v1/catalog/platform')
+    def get_platform_catalog(
+        operator: ActorDependency,
+        category_code: str = "",
+        subcategory_code: str = "",
+        query: str = "",
+    ):
+        require(operator, Capability.VIEW)
+        from .platform_catalog import list_platform_catalog
+        with store.read() as conn:
+            return list_platform_catalog(
+                conn,
+                category_code=category_code.strip(),
+                subcategory_code=subcategory_code.strip(),
+                query=query.strip(),
+            )
+
+    @app.post('/api/v1/catalog/platform/assays')
+    def post_platform_assay(payload: dict, operator: ActorDependency):
+        require(operator, Capability.CONFIRM_FACT)
+        from .platform_catalog import create_platform_assay
+        try:
+            with store.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return create_platform_assay(
+                    conn,
+                    category_code=str(payload.get("category_code") or "").strip(),
+                    subcategory_code=str(payload.get("subcategory_code") or "").strip(),
+                    name_zh=str(payload.get("name_zh") or "").strip(),
+                    name_en=str(payload.get("name_en") or "").strip(),
+                    default_unit=str(payload.get("default_unit") or "").strip(),
+                    pharmacopoeia_scope=str(payload.get("pharmacopoeia_scope") or "ChP/USP/EP").strip(),
+                    modality_tags=list(payload.get("modality_tags") or ["mAb"]),
+                    methods=list(payload.get("methods") or []),
+                    components=list(payload.get("components") or []),
+                    aliases=list(payload.get("aliases") or []),
+                )
+        except ValueError as exc:
+            raise WorkflowError("invalid_catalog_entry", str(exc)) from exc
+
+    @app.post('/api/v1/catalog/platform/aliases')
+    def post_platform_alias(payload: dict, operator: ActorDependency):
+        require(operator, Capability.CONFIRM_FACT)
+        from .platform_catalog import add_platform_alias
+        try:
+            with store.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return add_platform_alias(
+                    conn,
+                    entity_type=str(payload.get("entity_type") or "assay").strip(),
+                    entity_id=str(payload.get("entity_id") or "").strip(),
+                    raw_alias=str(payload.get("raw_alias") or "").strip(),
+                    source="user",
+                )
+        except ValueError as exc:
+            raise WorkflowError("invalid_catalog_alias", str(exc)) from exc
+
+    @app.post('/api/v1/projects/{project}/catalog/promote')
+    def promote_catalog_item(project: ProjectDependency, payload: dict, operator: ActorDependency):
+        from .assay_catalog import promote_to_platform_catalog
+        name_zh = str(payload.get("name_zh") or "").strip()
+        if not name_zh:
+            raise WorkflowError("invalid_catalog_entry", "请提供标准中文检项名称。")
+        return promote_to_platform_catalog(
+            store,
+            project,
+            name_zh=name_zh,
+            name_en=str(payload.get("name_en") or "").strip(),
+            method=str(payload.get("method") or "").strip(),
+            component_zh=str(payload.get("component_zh") or "").strip(),
+            component_en=str(payload.get("component_en") or "").strip(),
+            unit=str(payload.get("unit") or "").strip(),
+            result_type=str(payload.get("result_type") or "numeric").strip(),
+            category_code=str(payload.get("category_code") or "").strip(),
+            subcategory_code=str(payload.get("subcategory_code") or "").strip(),
+            aliases=list(payload.get("aliases") or []),
+            also_add_to_project=bool(payload.get("also_add_to_project", True)),
+            actor=operator,
+        )
+
+    @app.get('/api/v1/templates')
+    def get_templates(operator: ActorDependency):
+        require(operator, Capability.VIEW)
+        from .template_library import list_templates
+        return {"templates": list_templates()}
+
+    @app.get('/api/v1/templates/guide')
+    def get_templates_guide(operator: ActorDependency):
+        require(operator, Capability.VIEW)
+        guide_path = Path(__file__).resolve().parents[2] / "docs" / "标准模板最小改动填表说明.md"
+        content = guide_path.read_text(encoding="utf-8") if guide_path.is_file() else ""
+        return {"filename": "标准模板最小改动填表说明.md", "markdown": content}
+
+    @app.get('/api/v1/templates/{template_id}/download')
+    def download_template(template_id: str, operator: ActorDependency):
+        require(operator, Capability.VIEW)
+        from urllib.parse import quote
+        from .template_library import render_template
+        try:
+            filename, media_type, content = render_template(template_id)
+        except KeyError as exc:
+            raise WorkflowError("template_missing", "找不到所选标准模板。", 404) from exc
+        return Response(
+            content,
+            media_type=media_type,
+            headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(filename, safe="")},
+        )
+
+    @app.get('/api/v1/previews/{preview_id}/cleaning-audit')
+    def preview_cleaning_audit(preview_id: str, operator: ActorDependency, section: str | None = None):
+        require(operator, Capability.VIEW)
+        from .cleaning import summarize_cleaning_audit
+        from .models import RawObservation
+        with store.read() as conn:
+            workflow._upload(conn, preview_id)
+            rows = conn.execute("SELECT raw_json FROM workflow_candidates WHERE upload_id=?", (preview_id,)).fetchall()
+        raws = []
+        for row in rows:
+            obs = RawObservation.model_validate_json(row["raw_json"])
+            if section and obs.location.section != section:
+                continue
+            raws.append(obs)
+        return summarize_cleaning_audit(raws)
+
+    from .delivery_center import CoaDeliveryRequest, build_delivery_catalog, enrich_delivery_history_row, export_coa_delivery
+
+    @app.get('/api/v1/projects/{project}/delivery-catalog')
+    def project_delivery_catalog(project: ProjectDependency, operator: ActorDependency):
+        with store.read() as conn:
+            return build_delivery_catalog(conn, project, worksheets, operator)
+
+    @app.post('/api/v1/projects/{project}/deliveries/coa')
+    def project_coa_delivery(project: ProjectDependency, command: CoaDeliveryRequest, operator: ActorDependency):
+        with store.connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            return export_coa_delivery(conn, store, project, command, operator)
+
+    from .protocol_export import ProtocolDeliveryRequest, export_protocol_delivery
+
+    @app.post('/api/v1/projects/{project}/deliveries/protocol')
+    def project_protocol_delivery(project: ProjectDependency, command: ProtocolDeliveryRequest, operator: ActorDependency):
+        with store.connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            return export_protocol_delivery(conn, store, project, worksheets, command, operator)
+
+    @app.post('/api/v1/projects/{project}/demand-sheet/parse')
+    def parse_project_demand_sheet(
+        project: ProjectDependency,
+        operator: ActorDependency,
+        file: Annotated[UploadFile, File()],
+    ):
+        require(operator, Capability.PREVIEW)
+        from .demand_sheet_parser import parse_demand_sheet_bytes
+        try:
+            data = file.file.read(20 * 1024 * 1024 + 1)
+            suffix = Path(file.filename or '').suffix.lower()
+            if len(data) > 20 * 1024 * 1024 or suffix != '.xlsx':
+                raise WorkflowError('invalid_document', '请选择不超过20MB的生产样品需求表 Excel（.xlsx）。')
+            with store.read() as conn:
+                return parse_demand_sheet_bytes(data, Path(file.filename or 'demand.xlsx').name, conn=conn, project=project)
+        except WorkflowError:
+            raise
+        except (BadZipFile, KeyError, ValueError, XMLSyntaxError) as exc:
+            raise WorkflowError('invalid_document', f'无法解析生产样品需求表：{exc}') from exc
+        finally:
+            file.file.close()
+
+    @app.post('/api/v1/projects/{project}/demand-sheet/create-worksheets', status_code=201)
+    def create_demand_sheet_worksheets(project: ProjectDependency, payload: dict, operator: ActorDependency):
+        from .coa_workbench import create_worksheets_from_demand_sheet
+        return create_worksheets_from_demand_sheet(store, worksheets, project, payload, operator)
+
+    @app.get('/api/v1/projects/{project}/coa-sheets')
+    def project_coa_sheets(project: ProjectDependency, operator: ActorDependency):
+        require(operator, Capability.VIEW)
+        from .coa_workbench import list_project_coa_sheets
+        with store.read() as conn:
+            return list_project_coa_sheets(conn, project)
+
+    @app.patch('/api/v1/projects/{project}/samples/{sample_id}')
+    def patch_project_sample(project: ProjectDependency, sample_id: str, payload: dict, operator: ActorDependency):
+        require(operator, Capability.CONFIRM_FACT)
+        from .coa import update_sample_metadata
+        with store.connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            return update_sample_metadata(
+                conn,
+                project,
+                sample_id,
+                operator,
+                material_stage=payload.get('material_stage'),
+                process_scale=payload.get('process_scale'),
+                batch_phase=payload.get('batch_phase'),
+                presentation=payload.get('presentation'),
+                packaging=payload.get('packaging'),
+                product_name=payload.get('product_name'),
+                manufacture_date=payload.get('manufacture_date'),
+                expiry_date=payload.get('expiry_date'),
+                storage_condition=payload.get('storage_condition'),
+            )
+
+    @app.post('/api/v1/samples/{sample_id}/coa/{specification_id}/import-docx')
+    def import_docx_to_coa_sheet(
+        sample_id: str,
+        specification_id: str,
+        operator: ActorDependency,
+        file: Annotated[UploadFile, File()],
+    ):
+        require(operator, Capability.PREVIEW)
+        from .coa_workbench import import_docx_into_coa
+        try:
+            data = file.file.read(20 * 1024 * 1024 + 1)
+            suffix = Path(file.filename or '').suffix.lower()
+            if len(data) > 20 * 1024 * 1024 or suffix != '.docx':
+                raise WorkflowError('invalid_document', '请选择不超过20MB的中/英文 Word CoA（.docx）。')
+            filename = Path(file.filename or 'coa.docx').name
+            with store.read() as conn:
+                result = import_docx_into_coa(conn, sample_id, specification_id, data, filename)
+            source_id = hashlib.sha256(data).hexdigest()
+            with store.connect() as conn:
+                conn.execute('INSERT OR IGNORE INTO coa_sources VALUES (?,?,?)', (source_id, filename, data))
+            return {**result, 'source_id': source_id}
+        except WorkflowError:
+            raise
+        except (BadZipFile, KeyError, ValueError, XMLSyntaxError) as exc:
+            raise WorkflowError('invalid_document', f'无法解析 Word CoA：{exc}') from exc
+        finally:
+            file.file.close()
+
+    @app.post('/api/v1/samples/{sample_id}/coa/{specification_id}/publish-release')
+    def publish_coa_sheet_to_release(
+        sample_id: str,
+        specification_id: str,
+        operator: ActorDependency,
+        payload: dict | None = Body(default=None),
+    ):
+        from .coa_workbench import publish_coa_to_release
+        reason = str((payload or {}).get('reason') or '').strip() or '从 0M 放行 CoA 工作台发布正式放行结果'
+        with store.connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            return publish_coa_to_release(conn, versions, sample_id, specification_id, operator, reason=reason)
 
     @app.get('/api/v1/deliveries')
-    def deliveries(operator: ActorDependency, limit: Annotated[int, Query(ge=1, le=200)] = 50):
+    def deliveries(
+        operator: ActorDependency,
+        limit: Annotated[int, Query(ge=1, le=200)] = 80,
+        project: str | None = None,
+        kind: str | None = None,
+        q: str | None = None,
+    ):
         require(operator, Capability.EXPORT)
         with store.read() as conn:
-            rows = conn.execute(
-                "SELECT id, project, created_at, path, "
-                "json_extract(snapshot_json, '$.attachment.filename') AS attachment_filename, "
-                "json_extract(snapshot_json, '$.stability_document.version') AS report_version, "
-                "json_extract(snapshot_json, '$.stability_document.change_history') AS report_changes "
-                'FROM workflow_exports ORDER BY created_at DESC, id DESC LIMIT ?',
-                (limit,),
-            ).fetchall()
-        return [{'id': row['id'], 'project': row['project'], 'created_at': row['created_at'],
-                 'filename': Path(row['path']).name, 'attachment_filename': row['attachment_filename'],
-                 'report_version': row['report_version'], 'report_changes': row['report_changes']} for row in rows]
+            sql = 'SELECT id, project, revision, path, snapshot_json, created_at FROM workflow_exports'
+            params: list[object] = []
+            if project and project.strip():
+                sql += ' WHERE project = ?'
+                params.append(project.strip())
+            sql += ' ORDER BY created_at DESC, id DESC LIMIT ?'
+            params.append(limit)
+            rows = conn.execute(sql, params).fetchall()
+        enriched = [enrich_delivery_history_row(row) for row in rows]
+        if kind and kind.strip():
+            enriched = [item for item in enriched if item['delivery_kind'] == kind.strip()]
+        if q and q.strip():
+            kw = q.strip().casefold()
+            enriched = [
+                item for item in enriched
+                if kw in ' '.join([
+                    item['project'],
+                    item['download_filename'],
+                    item['kind_label'],
+                    ' '.join(item['batches']),
+                    item['scope_summary'],
+                    item['report_version'] or '',
+                ]).casefold()
+            ]
+        return enriched
 
     @app.get('/api/v1/deliveries/{export_id}/compare')
     def compare_delivery(export_id: str, baseline: str, operator: ActorDependency):

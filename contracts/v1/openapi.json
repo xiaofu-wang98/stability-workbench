@@ -2320,6 +2320,57 @@
               ],
               "title": "Scan Id"
             }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "xlsx",
+                "docx"
+              ],
+              "type": "string",
+              "default": "xlsx",
+              "title": "Format"
+            }
+          },
+          {
+            "name": "language",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "zh",
+                "en",
+                "bilingual"
+              ],
+              "type": "string",
+              "default": "bilingual",
+              "title": "Language"
+            }
+          },
+          {
+            "name": "stability_summary",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 4000,
+              "default": "",
+              "title": "Stability Summary"
+            }
+          },
+          {
+            "name": "document_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 20,
+              "default": "",
+              "title": "Document Version"
+            }
           }
         ],
         "responses": {
@@ -6219,6 +6270,106 @@
         }
       }
     },
+    "/api/v1/previews/{preview_id}/sheet-matrix": {
+      "get": {
+        "summary": "Preview Sheet Matrix",
+        "operationId": "preview_sheet_matrix_api_v1_previews__preview_id__sheet_matrix_get",
+        "parameters": [
+          {
+            "name": "preview_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Preview Id"
+            }
+          },
+          {
+            "name": "section",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Section"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/previews/{preview_id}/v5/committed-metadata": {
+      "post": {
+        "summary": "Update Committed Metadata",
+        "operationId": "update_committed_metadata_api_v1_previews__preview_id__v5_committed_metadata_post",
+        "parameters": [
+          {
+            "name": "preview_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Preview Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommittedMetadataUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/previews/{preview_id}/sync-worksheets": {
       "post": {
         "summary": "Sync Confirmed Worksheets",
@@ -6250,6 +6401,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SyncWorksheetsRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Command"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -8501,6 +8669,42 @@
         }
       }
     },
+    "/api/v1/reports/stability-preview": {
+      "post": {
+        "summary": "Stability Report Preview",
+        "operationId": "stability_report_preview_api_v1_reports_stability_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/reports": {
       "post": {
         "summary": "Report Export",
@@ -8611,6 +8815,753 @@
         }
       }
     },
+    "/api/v1/catalog/platform": {
+      "get": {
+        "summary": "Get Platform Catalog",
+        "operationId": "get_platform_catalog_api_v1_catalog_platform_get",
+        "parameters": [
+          {
+            "name": "category_code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Category Code"
+            }
+          },
+          {
+            "name": "subcategory_code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Subcategory Code"
+            }
+          },
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Query"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/catalog/platform/assays": {
+      "post": {
+        "summary": "Post Platform Assay",
+        "operationId": "post_platform_assay_api_v1_catalog_platform_assays_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Payload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/catalog/platform/aliases": {
+      "post": {
+        "summary": "Post Platform Alias",
+        "operationId": "post_platform_alias_api_v1_catalog_platform_aliases_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Payload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/catalog/promote": {
+      "post": {
+        "summary": "Promote Catalog Item",
+        "operationId": "promote_catalog_item_api_v1_projects__project__catalog_promote_post",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/templates": {
+      "get": {
+        "summary": "Get Templates",
+        "operationId": "get_templates_api_v1_templates_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/templates/guide": {
+      "get": {
+        "summary": "Get Templates Guide",
+        "operationId": "get_templates_guide_api_v1_templates_guide_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/templates/{template_id}/download": {
+      "get": {
+        "summary": "Download Template",
+        "operationId": "download_template_api_v1_templates__template_id__download_get",
+        "parameters": [
+          {
+            "name": "template_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Template Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/previews/{preview_id}/cleaning-audit": {
+      "get": {
+        "summary": "Preview Cleaning Audit",
+        "operationId": "preview_cleaning_audit_api_v1_previews__preview_id__cleaning_audit_get",
+        "parameters": [
+          {
+            "name": "preview_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Preview Id"
+            }
+          },
+          {
+            "name": "section",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Section"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/delivery-catalog": {
+      "get": {
+        "summary": "Project Delivery Catalog",
+        "operationId": "project_delivery_catalog_api_v1_projects__project__delivery_catalog_get",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/deliveries/coa": {
+      "post": {
+        "summary": "Project Coa Delivery",
+        "operationId": "project_coa_delivery_api_v1_projects__project__deliveries_coa_post",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoaDeliveryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/deliveries/protocol": {
+      "post": {
+        "summary": "Project Protocol Delivery",
+        "operationId": "project_protocol_delivery_api_v1_projects__project__deliveries_protocol_post",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProtocolDeliveryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/demand-sheet/parse": {
+      "post": {
+        "summary": "Parse Project Demand Sheet",
+        "operationId": "parse_project_demand_sheet_api_v1_projects__project__demand_sheet_parse_post",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_parse_project_demand_sheet_api_v1_projects__project__demand_sheet_parse_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/demand-sheet/create-worksheets": {
+      "post": {
+        "summary": "Create Demand Sheet Worksheets",
+        "operationId": "create_demand_sheet_worksheets_api_v1_projects__project__demand_sheet_create_worksheets_post",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/coa-sheets": {
+      "get": {
+        "summary": "Project Coa Sheets",
+        "operationId": "project_coa_sheets_api_v1_projects__project__coa_sheets_get",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/samples/{sample_id}": {
+      "patch": {
+        "summary": "Patch Project Sample",
+        "operationId": "patch_project_sample_api_v1_projects__project__samples__sample_id__patch",
+        "parameters": [
+          {
+            "name": "sample_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Sample Id"
+            }
+          },
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/samples/{sample_id}/coa/{specification_id}/import-docx": {
+      "post": {
+        "summary": "Import Docx To Coa Sheet",
+        "operationId": "import_docx_to_coa_sheet_api_v1_samples__sample_id__coa__specification_id__import_docx_post",
+        "parameters": [
+          {
+            "name": "sample_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Sample Id"
+            }
+          },
+          {
+            "name": "specification_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Specification Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_import_docx_to_coa_sheet_api_v1_samples__sample_id__coa__specification_id__import_docx_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/samples/{sample_id}/coa/{specification_id}/publish-release": {
+      "post": {
+        "summary": "Publish Coa Sheet To Release",
+        "operationId": "publish_coa_sheet_to_release_api_v1_samples__sample_id__coa__specification_id__publish_release_post",
+        "parameters": [
+          {
+            "name": "sample_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Sample Id"
+            }
+          },
+          {
+            "name": "specification_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Specification Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/deliveries": {
       "get": {
         "summary": "Deliveries",
@@ -8624,8 +9575,56 @@
               "type": "integer",
               "maximum": 200,
               "minimum": 1,
-              "default": 50,
+              "default": 80,
               "title": "Limit"
+            }
+          },
+          {
+            "name": "project",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
             }
           }
         ],
@@ -9378,6 +10377,20 @@
         ],
         "title": "Body_archive_source_api_v1_projects__project__source_imports_post"
       },
+      "Body_import_docx_to_coa_sheet_api_v1_samples__sample_id__coa__specification_id__import_docx_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_import_docx_to_coa_sheet_api_v1_samples__sample_id__coa__specification_id__import_docx_post"
+      },
       "Body_inspect_stability_protocol_api_v1_intake_protocol_post": {
         "properties": {
           "file": {
@@ -9405,6 +10418,20 @@
           "file"
         ],
         "title": "Body_inspect_upload_api_v1_intake_inspect_post"
+      },
+      "Body_parse_project_demand_sheet_api_v1_projects__project__demand_sheet_parse_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_parse_project_demand_sheet_api_v1_projects__project__demand_sheet_parse_post"
       },
       "Body_preview_api_v1_study_workbooks_preview_post": {
         "properties": {
@@ -9997,6 +11024,82 @@
         ],
         "title": "CellChange"
       },
+      "CoaDeliveryRequest": {
+        "properties": {
+          "batch": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Batch"
+          },
+          "source_mode": {
+            "type": "string",
+            "enum": [
+              "formal_coa",
+              "stability_0m_draft"
+            ],
+            "title": "Source Mode",
+            "default": "formal_coa"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "xlsx",
+              "docx"
+            ],
+            "title": "Format",
+            "default": "xlsx"
+          },
+          "language": {
+            "type": "string",
+            "enum": [
+              "zh",
+              "en",
+              "bilingual"
+            ],
+            "title": "Language",
+            "default": "bilingual"
+          },
+          "sample_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sample Id"
+          },
+          "specification_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Specification Id"
+          },
+          "confirm_draft_disclaimer": {
+            "type": "boolean",
+            "title": "Confirm Draft Disclaimer",
+            "default": false
+          },
+          "basis": {
+            "type": "string",
+            "maxLength": 500,
+            "title": "Basis",
+            "default": ""
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "batch"
+        ],
+        "title": "CoaDeliveryRequest"
+      },
       "CoaSave": {
         "properties": {
           "revision": {
@@ -10029,6 +11132,18 @@
             "maxLength": 250,
             "title": "Upload Id",
             "default": ""
+          },
+          "docx_source_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Docx Source Id"
           }
         },
         "type": "object",
@@ -10296,6 +11411,127 @@
         ],
         "title": "CoaZeroBatchSource"
       },
+      "CommittedMetadataUpdate": {
+        "properties": {
+          "section": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Section"
+          },
+          "batch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch"
+          },
+          "orientation": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "",
+                  "正置",
+                  "倒置",
+                  "平放"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Orientation"
+          },
+          "specification_text": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Specification Text"
+          },
+          "protocol_number": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Protocol Number"
+          },
+          "storage_location": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Storage Location"
+          },
+          "material_stage": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 250
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Material Stage"
+          },
+          "process_scale": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Process Scale"
+          },
+          "batch_phase": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Phase"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Reason",
+            "default": "在导入页补全研究表元数据与显示名称"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "section"
+        ],
+        "title": "CommittedMetadataUpdate"
+      },
       "ConfigurationChange": {
         "properties": {
           "base_revision": {
@@ -10521,6 +11757,11 @@
             "maxItems": 120,
             "minItems": 1,
             "title": "Sheet Ids"
+          },
+          "include_comparability_sheet": {
+            "type": "boolean",
+            "title": "Include Comparability Sheet",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -10702,6 +11943,12 @@
             "title": "Storage Location",
             "default": ""
           },
+          "header_remark": {
+            "type": "string",
+            "maxLength": 1000,
+            "title": "Header Remark",
+            "default": ""
+          },
           "idempotency_key": {
             "type": "string",
             "minLength": 1,
@@ -10857,6 +12104,18 @@
             "title": "Packaging",
             "default": ""
           },
+          "process_scale": {
+            "type": "string",
+            "maxLength": 100,
+            "title": "Process Scale",
+            "default": ""
+          },
+          "batch_phase": {
+            "type": "string",
+            "maxLength": 100,
+            "title": "Batch Phase",
+            "default": ""
+          },
           "item_standards": {
             "additionalProperties": {
               "items": {
@@ -10972,6 +12231,26 @@
             "minLength": 1,
             "title": "Method Version",
             "default": "not_reported"
+          },
+          "category_code": {
+            "type": "string",
+            "title": "Category Code",
+            "default": ""
+          },
+          "subcategory_code": {
+            "type": "string",
+            "title": "Subcategory Code",
+            "default": ""
+          },
+          "display_order": {
+            "type": "integer",
+            "title": "Display Order",
+            "default": 999
+          },
+          "platform_assay_id": {
+            "type": "string",
+            "title": "Platform Assay Id",
+            "default": ""
           },
           "specification_links": {
             "items": {
@@ -11157,6 +12436,26 @@
             "title": "Method Version",
             "default": "not_reported"
           },
+          "category_code": {
+            "type": "string",
+            "title": "Category Code",
+            "default": ""
+          },
+          "subcategory_code": {
+            "type": "string",
+            "title": "Subcategory Code",
+            "default": ""
+          },
+          "display_order": {
+            "type": "integer",
+            "title": "Display Order",
+            "default": 999
+          },
+          "platform_assay_id": {
+            "type": "string",
+            "title": "Platform Assay Id",
+            "default": ""
+          },
           "specification_links": {
             "items": {
               "$ref": "#/components/schemas/SpecificationCriterion"
@@ -11304,6 +12603,75 @@
               }
             ],
             "title": "Storage Location"
+          },
+          "header_remark": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Header Remark"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 250
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "study": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "long_term",
+                  "accelerated",
+                  "stress"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Study"
+          },
+          "condition": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 250
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Condition"
+          },
+          "orientation": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Orientation"
+          },
+          "confirm_result_migration": {
+            "type": "boolean",
+            "title": "Confirm Result Migration",
+            "default": false
           },
           "basis": {
             "type": "string",
@@ -12005,6 +13373,26 @@
             "minLength": 1,
             "title": "Method Version",
             "default": "not_reported"
+          },
+          "category_code": {
+            "type": "string",
+            "title": "Category Code",
+            "default": ""
+          },
+          "subcategory_code": {
+            "type": "string",
+            "title": "Subcategory Code",
+            "default": ""
+          },
+          "display_order": {
+            "type": "integer",
+            "title": "Display Order",
+            "default": 999
+          },
+          "platform_assay_id": {
+            "type": "string",
+            "title": "Platform Assay Id",
+            "default": ""
           }
         },
         "additionalProperties": false,
@@ -12060,6 +13448,26 @@
             "minLength": 1,
             "title": "Method Version",
             "default": "not_reported"
+          },
+          "category_code": {
+            "type": "string",
+            "title": "Category Code",
+            "default": ""
+          },
+          "subcategory_code": {
+            "type": "string",
+            "title": "Subcategory Code",
+            "default": ""
+          },
+          "display_order": {
+            "type": "integer",
+            "title": "Display Order",
+            "default": 999
+          },
+          "platform_assay_id": {
+            "type": "string",
+            "title": "Platform Assay Id",
+            "default": ""
           }
         },
         "additionalProperties": false,
@@ -12791,6 +14199,379 @@
         ],
         "title": "ProjectRule"
       },
+      "ProtocolDeliveryRequest": {
+        "properties": {
+          "template": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "ip501",
+                  "fx01"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Template"
+          },
+          "protocol_number": {
+            "type": "string",
+            "title": "Protocol Number",
+            "default": ""
+          },
+          "document_version": {
+            "type": "string",
+            "title": "Document Version",
+            "default": "1.0"
+          },
+          "product_name": {
+            "type": "string",
+            "title": "Product Name",
+            "default": ""
+          },
+          "batch": {
+            "type": "string",
+            "title": "Batch",
+            "default": ""
+          },
+          "sample_type": {
+            "type": "string",
+            "title": "Sample Type",
+            "default": "DS"
+          },
+          "presentation": {
+            "type": "string",
+            "title": "Presentation",
+            "default": ""
+          },
+          "packaging": {
+            "type": "string",
+            "title": "Packaging",
+            "default": ""
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": "临床批 / Clinical batch"
+          },
+          "process_scale": {
+            "type": "string",
+            "title": "Process Scale",
+            "default": ""
+          },
+          "batch_phase": {
+            "type": "string",
+            "title": "Batch Phase",
+            "default": ""
+          },
+          "manufacture_date": {
+            "type": "string",
+            "title": "Manufacture Date",
+            "default": ""
+          },
+          "start_date": {
+            "type": "string",
+            "title": "Start Date",
+            "default": ""
+          },
+          "location": {
+            "type": "string",
+            "title": "Location",
+            "default": "常熟工厂"
+          },
+          "site_name": {
+            "type": "string",
+            "title": "Site Name",
+            "default": "智享生物（苏州）股份有限公司常熟工厂QC实验室"
+          },
+          "site_name_en": {
+            "type": "string",
+            "title": "Site Name En",
+            "default": "QC laboratory of Changshu Site of Intellective Biologics (Suzhou) Co., Ltd."
+          },
+          "specification_name": {
+            "type": "string",
+            "title": "Specification Name",
+            "default": ""
+          },
+          "specification_number": {
+            "type": "string",
+            "title": "Specification Number",
+            "default": ""
+          },
+          "temp_storage_condition": {
+            "type": "string",
+            "title": "Temp Storage Condition",
+            "default": ""
+          },
+          "samples": {
+            "items": {
+              "$ref": "#/components/schemas/ProtocolSampleEntry"
+            },
+            "type": "array",
+            "title": "Samples"
+          },
+          "reference_standards": {
+            "items": {
+              "$ref": "#/components/schemas/ProtocolReferenceStandard"
+            },
+            "type": "array",
+            "title": "Reference Standards"
+          },
+          "reference_remark": {
+            "type": "string",
+            "title": "Reference Remark",
+            "default": ""
+          },
+          "language": {
+            "type": "string",
+            "enum": [
+              "zh",
+              "en",
+              "bilingual"
+            ],
+            "title": "Language",
+            "default": "bilingual"
+          },
+          "purpose_text": {
+            "type": "string",
+            "title": "Purpose Text",
+            "default": ""
+          },
+          "responsibility_text": {
+            "type": "string",
+            "title": "Responsibility Text",
+            "default": ""
+          },
+          "worksheet_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Worksheet Ids"
+          },
+          "studies": {
+            "items": {
+              "$ref": "#/components/schemas/ProtocolStudySpec"
+            },
+            "type": "array",
+            "title": "Studies"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "ProtocolDeliveryRequest"
+      },
+      "ProtocolReferenceStandard": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "lot_no": {
+            "type": "string",
+            "title": "Lot No",
+            "default": ""
+          },
+          "strength": {
+            "type": "string",
+            "title": "Strength",
+            "default": ""
+          },
+          "packaging": {
+            "type": "string",
+            "title": "Packaging",
+            "default": ""
+          },
+          "storage_condition": {
+            "type": "string",
+            "title": "Storage Condition",
+            "default": ""
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "ProtocolReferenceStandard"
+      },
+      "ProtocolSampleEntry": {
+        "properties": {
+          "product_name": {
+            "type": "string",
+            "title": "Product Name",
+            "default": ""
+          },
+          "batch": {
+            "type": "string",
+            "title": "Batch",
+            "default": ""
+          },
+          "packaging_spec": {
+            "type": "string",
+            "title": "Packaging Spec",
+            "default": ""
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "ProtocolSampleEntry"
+      },
+      "ProtocolStudyItem": {
+        "properties": {
+          "category": {
+            "type": "string",
+            "title": "Category",
+            "default": ""
+          },
+          "item": {
+            "type": "string",
+            "title": "Item"
+          },
+          "method": {
+            "type": "string",
+            "title": "Method",
+            "default": ""
+          },
+          "criterion": {
+            "type": "string",
+            "title": "Criterion",
+            "default": ""
+          },
+          "sample_volume_ml": {
+            "type": "string",
+            "title": "Sample Volume Ml",
+            "default": ""
+          },
+          "full_test_vials": {
+            "type": "string",
+            "title": "Full Test Vials",
+            "default": ""
+          },
+          "required_points": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Required Points"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "item"
+        ],
+        "title": "ProtocolStudyItem"
+      },
+      "ProtocolStudySpec": {
+        "properties": {
+          "section": {
+            "type": "string",
+            "title": "Section",
+            "default": ""
+          },
+          "study": {
+            "type": "string",
+            "enum": [
+              "long_term",
+              "accelerated",
+              "stress"
+            ],
+            "title": "Study",
+            "default": "long_term"
+          },
+          "condition": {
+            "type": "string",
+            "title": "Condition",
+            "default": ""
+          },
+          "orientation": {
+            "type": "string",
+            "title": "Orientation",
+            "default": ""
+          },
+          "points": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Points"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ProtocolStudyItem"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "point_testing_qty": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Point Testing Qty"
+          },
+          "point_backup_qty": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Point Backup Qty"
+          },
+          "backup_mode": {
+            "type": "string",
+            "enum": [
+              "pooled",
+              "per_point"
+            ],
+            "title": "Backup Mode",
+            "default": "pooled"
+          },
+          "testing_qty": {
+            "type": "string",
+            "title": "Testing Qty",
+            "default": ""
+          },
+          "backup_qty": {
+            "type": "string",
+            "title": "Backup Qty",
+            "default": ""
+          },
+          "total_qty": {
+            "type": "string",
+            "title": "Total Qty",
+            "default": ""
+          },
+          "criteria_mode": {
+            "type": "string",
+            "enum": [
+              "specification",
+              "report_result"
+            ],
+            "title": "Criteria Mode",
+            "default": "specification"
+          },
+          "criteria_text": {
+            "type": "string",
+            "title": "Criteria Text",
+            "default": ""
+          },
+          "zero_month_from_release": {
+            "type": "boolean",
+            "title": "Zero Month From Release",
+            "default": true
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "ProtocolStudySpec"
+      },
       "QuickCompare": {
         "properties": {
           "axis_mode": {
@@ -13292,6 +15073,95 @@
         ],
         "title": "RemoveWorksheetRow"
       },
+      "ReportAbnormalEvent": {
+        "properties": {
+          "number": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Number",
+            "default": ""
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "root_cause": {
+            "type": "string",
+            "maxLength": 4000,
+            "title": "Root Cause",
+            "default": ""
+          },
+          "conclusion": {
+            "type": "string",
+            "maxLength": 4000,
+            "title": "Conclusion",
+            "default": ""
+          },
+          "closed": {
+            "type": "string",
+            "enum": [
+              "",
+              "是",
+              "否",
+              "Yes",
+              "No"
+            ],
+            "title": "Closed",
+            "default": ""
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "ReportAbnormalEvent"
+      },
+      "ReportEquipment": {
+        "properties": {
+          "study": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Study",
+            "default": ""
+          },
+          "batch": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Batch",
+            "default": ""
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 300,
+            "title": "Name",
+            "default": ""
+          },
+          "site": {
+            "type": "string",
+            "maxLength": 300,
+            "title": "Site",
+            "default": ""
+          },
+          "number": {
+            "type": "string",
+            "maxLength": 300,
+            "title": "Number",
+            "default": ""
+          },
+          "temperature": {
+            "type": "string",
+            "maxLength": 300,
+            "title": "Temperature",
+            "default": ""
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "ReportEquipment"
+      },
       "ReportRequest": {
         "properties": {
           "axis_mode": {
@@ -13392,6 +15262,21 @@
             "type": "boolean",
             "title": "Include Charts",
             "default": true
+          },
+          "language": {
+            "type": "string",
+            "enum": [
+              "zh",
+              "en",
+              "bilingual"
+            ],
+            "title": "Language",
+            "default": "bilingual"
+          },
+          "require_multi_batch": {
+            "type": "boolean",
+            "title": "Require Multi Batch",
+            "default": false
           },
           "stability_document": {
             "anyOf": [
@@ -14016,6 +15901,16 @@
               }
             ],
             "title": "Reporting Basis"
+          },
+          "category_code": {
+            "type": "string",
+            "title": "Category Code",
+            "default": ""
+          },
+          "subcategory_code": {
+            "type": "string",
+            "title": "Subcategory Code",
+            "default": ""
           }
         },
         "additionalProperties": false,
@@ -14160,6 +16055,36 @@
             "type": "string",
             "title": "Purpose"
           },
+          "process_scale": {
+            "type": "string",
+            "title": "Process Scale",
+            "default": ""
+          },
+          "batch_phase": {
+            "type": "string",
+            "title": "Batch Phase",
+            "default": ""
+          },
+          "product_name": {
+            "type": "string",
+            "title": "Product Name",
+            "default": ""
+          },
+          "manufacture_date": {
+            "type": "string",
+            "title": "Manufacture Date",
+            "default": ""
+          },
+          "expiry_date": {
+            "type": "string",
+            "title": "Expiry Date",
+            "default": ""
+          },
+          "storage_condition": {
+            "type": "string",
+            "title": "Storage Condition",
+            "default": ""
+          },
           "source": {
             "type": "string",
             "title": "Source"
@@ -14236,6 +16161,42 @@
             "maxLength": 250,
             "minLength": 1,
             "title": "Purpose"
+          },
+          "process_scale": {
+            "type": "string",
+            "maxLength": 250,
+            "title": "Process Scale",
+            "default": ""
+          },
+          "batch_phase": {
+            "type": "string",
+            "maxLength": 250,
+            "title": "Batch Phase",
+            "default": ""
+          },
+          "product_name": {
+            "type": "string",
+            "maxLength": 250,
+            "title": "Product Name",
+            "default": ""
+          },
+          "manufacture_date": {
+            "type": "string",
+            "maxLength": 250,
+            "title": "Manufacture Date",
+            "default": ""
+          },
+          "expiry_date": {
+            "type": "string",
+            "maxLength": 250,
+            "title": "Expiry Date",
+            "default": ""
+          },
+          "storage_condition": {
+            "type": "string",
+            "maxLength": 250,
+            "title": "Storage Condition",
+            "default": ""
           }
         },
         "type": "object",
@@ -14676,9 +16637,7 @@
           },
           "worksheet_sync": {
             "items": {
-              "additionalProperties": {
-                "type": "string"
-              },
+              "additionalProperties": true,
               "type": "object"
             },
             "type": "array",
@@ -14996,10 +16955,84 @@
       },
       "StabilityDocument": {
         "properties": {
+          "batch_numbers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "title": "Batch Numbers",
+            "default": []
+          },
+          "equipment_rows": {
+            "items": {
+              "$ref": "#/components/schemas/ReportEquipment"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "title": "Equipment Rows",
+            "default": []
+          },
+          "abnormal_events": {
+            "items": {
+              "$ref": "#/components/schemas/ReportAbnormalEvent"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "title": "Abnormal Events",
+            "default": []
+          },
+          "packaging_confirmed": {
+            "type": "boolean",
+            "title": "Packaging Confirmed",
+            "default": false
+          },
+          "document_number": {
+            "type": "string",
+            "maxLength": 120,
+            "title": "Document Number",
+            "default": ""
+          },
+          "distribution": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Distribution",
+            "default": "QC"
+          },
           "purpose": {
             "type": "string",
             "maxLength": 4000,
             "title": "Purpose",
+            "default": ""
+          },
+          "responsibilities": {
+            "type": "string",
+            "maxLength": 4000,
+            "title": "Responsibilities",
+            "default": ""
+          },
+          "product_name": {
+            "type": "string",
+            "maxLength": 300,
+            "title": "Product Name",
+            "default": ""
+          },
+          "packaging": {
+            "type": "string",
+            "maxLength": 300,
+            "title": "Packaging",
+            "default": ""
+          },
+          "start_date": {
+            "type": "string",
+            "maxLength": 100,
+            "title": "Start Date",
+            "default": ""
+          },
+          "manufacture_date": {
+            "type": "string",
+            "maxLength": 100,
+            "title": "Manufacture Date",
             "default": ""
           },
           "equipment": {
@@ -15025,13 +17058,23 @@
             "maxLength": 50,
             "minLength": 1,
             "title": "Version",
-            "default": "草稿"
+            "default": "1.0"
           },
           "change_history": {
             "type": "string",
             "maxLength": 4000,
             "title": "Change History",
             "default": ""
+          },
+          "language": {
+            "type": "string",
+            "enum": [
+              "zh",
+              "en",
+              "bilingual"
+            ],
+            "title": "Language",
+            "default": "bilingual"
           }
         },
         "additionalProperties": false,
@@ -15426,6 +17469,34 @@
         ],
         "title": "StudySave"
       },
+      "SyncWorksheetsRequest": {
+        "properties": {
+          "material_stages": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Material Stages"
+          },
+          "process_scales": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Process Scales"
+          },
+          "batch_phases": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Batch Phases"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "SyncWorksheetsRequest"
+      },
       "TaskBatchApply": {
         "properties": {
           "base_revision": {
@@ -15509,7 +17580,8 @@
               "suggested",
               "exclude_selected",
               "classify",
-              "keep_single"
+              "keep_single",
+              "repeat_source"
             ],
             "title": "Operation"
           },
@@ -15906,6 +17978,26 @@
                 "type": "null"
               }
             ]
+          },
+          "category_code": {
+            "type": "string",
+            "title": "Category Code",
+            "default": ""
+          },
+          "category_name_zh": {
+            "type": "string",
+            "title": "Category Name Zh",
+            "default": ""
+          },
+          "subcategory_name_zh": {
+            "type": "string",
+            "title": "Subcategory Name Zh",
+            "default": ""
+          },
+          "category_order": {
+            "type": "integer",
+            "title": "Category Order",
+            "default": 99
           }
         },
         "additionalProperties": false,
@@ -16189,6 +18281,15 @@
               }
             ],
             "title": "Commit Receipt"
+          },
+          "section_statuses": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Section Statuses",
+            "default": []
           }
         },
         "additionalProperties": false,

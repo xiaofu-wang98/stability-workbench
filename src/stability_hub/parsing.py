@@ -199,6 +199,8 @@ def parse_xlsx(path: Path, *, allow_partial=False, progress=None) -> ParsedDocum
 
 
 def parse_docx(path: Path) -> ParsedDocument:
+    from .docx_coa import _expand_docx_table, _extract_header_metadata, is_auxiliary_docx_table, parse_docx_coa_table
+
     with ZipFile(path) as archive:
         root = etree.fromstring(
             archive.read("word/document.xml"), parser=etree.XMLParser(resolve_entities=False, no_network=True)
@@ -206,7 +208,32 @@ def parse_docx(path: Path) -> ParsedDocument:
     metadata: dict[str, str] = {}
     observations: list[RawObservation] = []
     body = root.find(W + "body")
-    for ti, table in enumerate(body.findall(W + "tbl"), 1):
+    tables = list(enumerate(body.findall(W + "tbl"), 1))
+    coa_results: dict[int, tuple[dict[str, str], list[RawObservation]]] = {}
+    for ti, table in tables:
+        coa_parsed = parse_docx_coa_table(table, ti)
+        if coa_parsed is not None:
+            coa_results[ti] = coa_parsed
+    has_coa_table = bool(coa_results)
+
+    for ti, table in tables:
+        if ti in coa_results:
+            coa_meta, coa_obs = coa_results[ti]
+            for k, v in coa_meta.items():
+                if v and k not in metadata:
+                    metadata[k] = v
+            observations.extend(coa_obs)
+            continue
+        if has_coa_table:
+            grid = _expand_docx_table(table)
+            if is_auxiliary_docx_table(grid):
+                continue
+            hdr_meta, _, _ = _extract_header_metadata(grid, len(grid))
+            if hdr_meta:
+                for k, v in hdr_meta.items():
+                    if v and k not in metadata:
+                        metadata[k] = v
+                continue
         xml_rows = table.findall(W + "tr")
         rows = [["".join(c.itertext(W + "t")) for c in row.findall(W + "tc")] for row in xml_rows]
         if not rows or not any(v.strip() for row in rows for v in row):

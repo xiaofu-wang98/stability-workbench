@@ -11,7 +11,17 @@ from unicodedata import normalize
 
 from openpyxl import load_workbook
 
-from .business_worksheets import HEADER_METADATA_FIELDS, CreateWorksheet, StudyIdentity, adopted_scope, historical_row_key, historical_rows, scope_result_entries
+from .business_worksheets import (
+    HEADER_METADATA_FIELDS,
+    CreateWorksheet,
+    StudyIdentity,
+    adopted_scope,
+    format_worksheet_display_name,
+    historical_row_key,
+    historical_rows,
+    infer_orientation_from_text,
+    scope_result_entries,
+)
 from .matrix_fields import timepoint_token
 from .models import ProjectConfig, StabilityRecord, digest
 from .specification_preview import matching_standards, protocol_numbers, specification_material_scope, unambiguous_standard_sources
@@ -237,10 +247,44 @@ def confirmed_metadata_sources(conn, project, identity, values, fingerprint):
             for field, value in values.items() if value and value == preview[field]}
 
 
-def provision_from_results(conn, worksheets, project, version_ids, actor):
+SAMPLE_TYPE_SUGGESTED_STAGE = {
+    "DS": "原液",
+    "DP": "制剂",
+    "placebo": "安慰剂",
+}
+
+
+def provision_from_results(
+    conn,
+    worksheets,
+    project,
+    version_ids,
+    actor,
+    *,
+    material_stages=None,
+    process_scales=None,
+    batch_phases=None,
+):
     """Generate plans from newly confirmed matrix results within the submission transaction."""
+    from .coa import batch_profile_memory
     from .identity_associations import adopted
 
+    stage_map = {
+        str(k).strip(): str(v).strip()
+        for k, v in (material_stages or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+    scale_map = {
+        str(k).strip(): str(v).strip()
+        for k, v in (process_scales or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+    phase_map = {
+        str(k).strip(): str(v).strip()
+        for k, v in (batch_phases or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+    memory = batch_profile_memory(conn, project)
     outcomes = []
     seen = set()
     for version_id in dict.fromkeys(version_ids):
@@ -248,9 +292,14 @@ def provision_from_results(conn, worksheets, project, version_ids, actor):
         record = StabilityRecord.model_validate_json(version["record_json"])
         if record.key.study not in {"long_term", "accelerated", "stress"}:
             continue
-        if not any((source.get("raw_json") or {}).get("adapter") == "stability_matrix"
-                   for source in json.loads(version["source_json"])):
+        sources = json.loads(version["source_json"])
+        if not any((source.get("raw_json") or {}).get("adapter") == "stability_matrix" for source in sources):
             continue
+        source_section = next(
+            (((s.get("raw_json") or {}).get("location") or {}).get("section", "") for s in sources
+             if ((s.get("raw_json") or {}).get("location") or {}).get("section")),
+            "",
+        )
         selected = adopted(conn, project, version["slot_id"])
         if selected is None or selected["id"] != version_id:
             continue
@@ -261,8 +310,16 @@ def provision_from_results(conn, worksheets, project, version_ids, actor):
             continue
         seen.add(signature)
         slot_id = version["slot_id"]
-        outcome = {"slot_id": slot_id, "batch": identity.batch, "study": identity.study,
-                   "condition": identity.condition}
+        inferred_orient = identity.orientation or infer_orientation_from_text(identity.condition, source_section)
+        batch_mem = memory.get(identity.batch, {})
+        outcome = {
+            "slot_id": slot_id,
+            "batch": identity.batch,
+            "study": identity.study,
+            "condition": identity.condition,
+            "orientation": inferred_orient,
+            "sample_type": identity.sample_type,
+        }
         encoded_identity = identity.model_dump_json(exclude={"sample_id"} if not identity.sample_id else set())
         existing = conn.execute("""SELECT id FROM business_worksheets
             WHERE project=? AND identity_json=? AND deleted_at IS NULL""", (project, encoded_identity)).fetchone()
@@ -272,14 +329,38 @@ def provision_from_results(conn, worksheets, project, version_ids, actor):
         try:
             seed = plan_seed(conn, worksheets, project, actor, source="results", batch=identity.batch,
                              slot_id=slot_id, source_id=None, table=None)
+            source_stage = (seed.get("material_stage") or "").strip()
+            confirmed_stage = (
+                stage_map.get(slot_id)
+                or stage_map.get(identity.batch)
+                or stage_map.get(identity.sample_type, "")
+            )
+            confirmed_scale = (
+                scale_map.get(slot_id)
+                or scale_map.get(identity.batch)
+                or batch_mem.get("process_scale", "")
+            )
+            confirmed_phase = (
+                phase_map.get(slot_id)
+                or phase_map.get(identity.batch)
+                or batch_mem.get("batch_phase", "")
+            )
+            material_stage = source_stage or confirmed_stage
             missing = []
             if not seed.get("start_date"):
                 missing.append("开始日期")
-            if not identity.sample_id and not seed.get("material_stage"):
+            if not identity.sample_id and not material_stage:
                 missing.append("样品材料阶段")
             if missing:
-                outcomes.append({**outcome, "status": "needs_input",
-                                 "reason": "请核对并补齐" + "、".join(missing) + "。"})
+                outcomes.append({
+                    **outcome,
+                    "status": "needs_input",
+                    "missing_fields": missing,
+                    "suggested_material_stage": batch_mem.get("material_stage") or SAMPLE_TYPE_SUGGESTED_STAGE.get(identity.sample_type, ""),
+                    "suggested_process_scale": batch_mem.get("process_scale", ""),
+                    "suggested_batch_phase": batch_mem.get("batch_phase", ""),
+                    "reason": "请核对并补齐" + "、".join(missing) + "。",
+                })
                 continue
             points = [{"unit": point["label"][-1], "amount": int(point["label"][:-1]),
                        "required_items": point["items"],
@@ -287,13 +368,29 @@ def provision_from_results(conn, worksheets, project, version_ids, actor):
             if len(points) > 120 or len(seed["items"]) > 150:
                 outcomes.append({**outcome, "status": "needs_input", "reason": "研究范围超过单表容量。"})
                 continue
+            stage_desc = " / ".join(p for p in (material_stage, confirmed_scale, confirmed_phase) if p)
+            basis = (
+                f"从已确认的历史 Excel 结果生成（操作员确认：{stage_desc}）"
+                if confirmed_stage and not source_stage
+                else "从已确认的历史 Excel 结果生成"
+            )
+            friendly_name = format_worksheet_display_name(
+                identity.batch,
+                sample_type=identity.sample_type,
+                study=identity.study,
+                condition=identity.condition,
+                orientation=inferred_orient,
+                study_id=identity.study_id,
+                presentation=identity.presentation,
+            )
             command = CreateWorksheet(
-                name=" · ".join((identity.batch, identity.study_id, identity.condition)),
+                name=friendly_name,
                 identity=identity, start_date=date.fromisoformat(seed["start_date"]),
                 seed_slot_id=slot_id, sample_id=identity.sample_id,
                 items=tuple(item["id"] for item in seed["items"]), points=points,
-                material_stage=seed.get("material_stage", ""), packaging=seed.get("packaging", ""),
-                basis="从已确认的历史 Excel 结果生成", idempotency_key="history-provision:" + digest([project, slot_id, version_id]),
+                material_stage=material_stage, packaging=seed.get("packaging", ""),
+                process_scale=confirmed_scale, batch_phase=confirmed_phase,
+                basis=basis, idempotency_key="history-provision:" + digest([project, slot_id, version_id]),
             )
             conn.execute("SAVEPOINT provision_history")
             try:
@@ -303,7 +400,13 @@ def provision_from_results(conn, worksheets, project, version_ids, actor):
                 raise
             finally:
                 conn.execute("RELEASE provision_history")
-            outcomes.append({**outcome, "status": "created", "id": created["id"]})
+            if confirmed_scale or confirmed_phase:
+                memory.setdefault(identity.batch, {"material_stage": material_stage, "process_scale": "", "batch_phase": ""})
+                if confirmed_scale:
+                    memory[identity.batch]["process_scale"] = confirmed_scale
+                if confirmed_phase:
+                    memory[identity.batch]["batch_phase"] = confirmed_phase
+            outcomes.append({**outcome, "status": "created", "id": created["id"], "name": friendly_name})
         except WorkflowError as exc:
             outcomes.append({**outcome, "status": "needs_input", "reason": str(exc)})
     return outcomes
